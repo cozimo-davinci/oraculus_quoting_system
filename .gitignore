@@ -31,3 +31,6 @@ logs/
 *.log
 .DS_Store
 Thumbs.db
+
+# Local Agent Customizations
+.agents/

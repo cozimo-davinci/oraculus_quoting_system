@@ -1,0 +1,33 @@
+# Environment & Secrets (NEVER commit)
+.env
+.env.*
+**/.env
+**/.env.*
+worker/.dev.vars
+*.pem
+*.key
+
+# Proprietary & Legacy Directories (excluded from public repo)
+backend/
+knowledge/
+docs/designs/
+
+# Local Scratch Scripts
+amalfi_generated.ts
+parse_amalfi.js
+parse_amalfi.py
+
+# Dependencies & Build Outputs
+node_modules/
+**/node_modules/
+dist/
+**/dist/
+.wrangler/
+**/.wrangler/
+
+# Logs & OS Files
+logs/
+**/logs/
+*.log
+.DS_Store
+Thumbs.db

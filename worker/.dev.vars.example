@@ -1,0 +1,9 @@
+# Copy to worker/.dev.vars for local `wrangler dev` (never commit real secrets!)
+SUPABASE_URL="https://your-project-ref.supabase.co"
+SUPABASE_PUBLISHABLE_KEY="your-supabase-publishable-key"
+SUPABASE_SECRET_KEY="your-supabase-service-role-key"
+GOOGLE_PLACES_API_KEY="your-google-places-api-key"
+CF_ACCOUNT_ID="your-cloudflare-account-id"
+CF_BROWSER_RUN_TOKEN="your-cloudflare-browser-rendering-edit-token"
+GROQ_API_KEY="your-groq-api-key"
+ALLOWED_ORIGINS="http://localhost:5173,http://localhost:8787"

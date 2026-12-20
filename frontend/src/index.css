@@ -1,0 +1,211 @@
+@import "tailwindcss";
+@import "tw-animate-css";
+
+@custom-variant dark (&:is(.dark *));
+
+@font-face {
+  font-family: 'Satoshi';
+  src: url('/fonts/Satoshi-Regular.woff2') format('woff2');
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Satoshi';
+  src: url('/fonts/Satoshi-Medium.woff2') format('woff2');
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: 'Satoshi';
+  src: url('/fonts/Satoshi-Bold.woff2') format('woff2');
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+@theme inline {
+  --font-sans: 'Satoshi', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --radius-sm: calc(var(--radius) - 4px);
+  --radius-md: calc(var(--radius) - 2px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+  --radius-2xl: calc(var(--radius) + 8px);
+  --radius-3xl: calc(var(--radius) + 12px);
+  --radius-4xl: calc(var(--radius) + 16px);
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
+  --color-user-bubble: var(--user-bubble);
+  --color-user-bubble-foreground: var(--user-bubble-foreground);
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
+}
+
+/* Claude Duet Warm Light Theme */
+:root {
+  --radius: 0.75rem;
+  --background: #FAF9F5;
+  --foreground: #1C1917;
+  --card: #FFFFFF;
+  --card-foreground: #1C1917;
+  --popover: #FFFFFF;
+  --popover-foreground: #1C1917;
+  --primary: #1F4E5A;
+  --primary-foreground: #FAF9F5;
+  --secondary: #F2F0E9;
+  --secondary-foreground: #1C1917;
+  --muted: #F2F0E9;
+  --muted-foreground: #57534E;
+  --accent: #EAE6DC;
+  --accent-foreground: #1C1917;
+  --destructive: #DC2626;
+  --border: #E5E2DC;
+  --input: #E5E2DC;
+  --ring: #1F4E5A;
+  --user-bubble: #F5D5C6;
+  --user-bubble-foreground: #1C1917;
+
+  --chart-1: #1F4E5A;
+  --chart-2: #D97757;
+  --chart-3: #2C666E;
+  --chart-4: #B45309;
+  --chart-5: #0F766E;
+
+  /* Warm Light Sidebar */
+  --sidebar: #F4F2EC;
+  --sidebar-foreground: #1C1917;
+  --sidebar-primary: #1F4E5A;
+  --sidebar-primary-foreground: #FFFFFF;
+  --sidebar-accent: #E9E6DE;
+  --sidebar-accent-foreground: #1C1917;
+  --sidebar-border: #E5E2DC;
+  --sidebar-ring: #1F4E5A;
+
+  /* Brand & Legacy Compatibility Aliases */
+  --onyx: #141413;
+  --platinum: #F2F0E9;
+  --dark-teal: #153841;
+  --stormy-teal: #1F4E5A;
+  --frosted-blue: #1F4E5A;
+}
+
+/* Claude Duet Charcoal Dark Theme */
+.dark {
+  --background: #141413;
+  --foreground: #F3F1EC;
+  --card: #1C1B1A;
+  --card-foreground: #F3F1EC;
+  --popover: #1C1B1A;
+  --popover-foreground: #F3F1EC;
+  --primary: #7CC4D8;
+  --primary-foreground: #141413;
+  --secondary: #242320;
+  --secondary-foreground: #F3F1EC;
+  --muted: #242320;
+  --muted-foreground: #A8A29E;
+  --accent: #2C2A26;
+  --accent-foreground: #F3F1EC;
+  --destructive: #EF4444;
+  --border: #2F2D2A;
+  --input: #2F2D2A;
+  --ring: #7CC4D8;
+  --user-bubble: #3D2B24;
+  --user-bubble-foreground: #F3F1EC;
+
+  --chart-1: #7CC4D8;
+  --chart-2: #E59876;
+  --chart-3: #4EA1B5;
+  --chart-4: #F59E0B;
+  --chart-5: #2DD4BF;
+
+  /* Charcoal Dark Sidebar */
+  --sidebar: #181716;
+  --sidebar-foreground: #F3F1EC;
+  --sidebar-primary: #7CC4D8;
+  --sidebar-primary-foreground: #141413;
+  --sidebar-accent: #242320;
+  --sidebar-accent-foreground: #F3F1EC;
+  --sidebar-border: #2F2D2A;
+  --sidebar-ring: #7CC4D8;
+
+  /* Brand & Legacy Compatibility Aliases */
+  --onyx: #141413;
+  --platinum: #F2F0E9;
+  --dark-teal: #153841;
+  --stormy-teal: #2C666E;
+  --frosted-blue: #7CC4D8;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  html,
+  body {
+    overflow-x: clip;
+    max-width: 100%;
+  }
+
+  body {
+    @apply bg-background text-foreground font-sans antialiased;
+  }
+}
+
+.glass-panel {
+  background: var(--card);
+  border: 1px solid var(--border);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04);
+}
+
+.dark .glass-panel {
+  box-shadow: 0 4px 20px rgba(0, 0, 0, 0.25);
+}
+
+.custom-scrollbar::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb {
+  background: var(--border);
+  border-radius: 9999px;
+}
+
+.custom-scrollbar::-webkit-scrollbar-thumb:hover {
+  background: var(--muted-foreground);
+}

@@ -1,0 +1,102 @@
+import { lazy, Suspense } from 'react';
+import { createBrowserRouter, RouterProvider, Navigate, Outlet } from 'react-router-dom';
+import { QueryClientProvider } from '@tanstack/react-query';
+import { ThemeProvider } from 'next-themes';
+import { Loader2 } from 'lucide-react';
+import { hasRoleAtLeast, type UserRole } from '@sliding-doors/shared';
+import SidebarLayout from '@/app/layout/SidebarLayout';
+import { Toaster } from '@/components/ui/sonner';
+import { AuthProvider, useAuth } from '@/context/AuthContext';
+import { queryClient } from '@/lib/queryClient';
+
+const Login = lazy(() => import('@/app/routes/Login'));
+const Dashboard = lazy(() => import('./app/routes/Dashboard'));
+const CreateUser = lazy(() => import('@/app/routes/Admin/CreateUser'));
+const AllUsers = lazy(() => import('@/app/routes/Admin/AllUsers'));
+const ProductVault = lazy(() => import('@/app/routes/Admin/ProductVault'));
+const Calculator = lazy(() => import('@/app/routes/Calculator'));
+const QuotePreview = lazy(() => import('@/app/routes/QuotePreview'));
+const AiAssistant = lazy(() => import('@/app/routes/AiAssistant'));
+const Profile = lazy(() => import('@/app/routes/Profile'));
+
+function RouteLoader() {
+  return (
+    <div className="min-h-[60vh] bg-background flex items-center justify-center">
+      <Loader2 className="w-7 h-7 animate-spin text-primary" />
+    </div>
+  );
+}
+
+function LazyPage({ children }: { children: React.ReactNode }) {
+  return <Suspense fallback={<RouteLoader />}>{children}</Suspense>;
+}
+
+const ProtectedRoute = ({ requiredRole }: { requiredRole?: UserRole }) => {
+  const { user, isLoading } = useAuth();
+
+  if (isLoading) {
+    return (
+      <div className="min-h-screen bg-background flex items-center justify-center">
+        <Loader2 className="w-8 h-8 animate-spin text-primary" />
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <Navigate to="/login" replace />;
+  }
+
+  if (requiredRole && !hasRoleAtLeast(user.role, requiredRole)) {
+    return <Navigate to="/dashboard" replace />;
+  }
+
+  return <Outlet />;
+};
+
+const router = createBrowserRouter([
+  { path: '/login', element: <LazyPage><Login /></LazyPage> },
+  {
+    element: <ProtectedRoute />,
+    children: [
+      {
+        element: <SidebarLayout />,
+        children: [
+          { path: '/dashboard', element: <LazyPage><Dashboard /></LazyPage> },
+          { path: '/calculator', element: <LazyPage><Calculator /></LazyPage> },
+          { path: '/assistant', element: <LazyPage><AiAssistant /></LazyPage> },
+          { path: '/assistant/:conversationId', element: <LazyPage><AiAssistant /></LazyPage> },
+          { path: '/profile', element: <LazyPage><Profile /></LazyPage> },
+          { path: '/', element: <Navigate to="/dashboard" replace /> },
+          {
+            element: <ProtectedRoute requiredRole="admin" />,
+            children: [
+              { path: '/all-users', element: <LazyPage><AllUsers /></LazyPage> },
+              { path: '/admin/create-user', element: <LazyPage><CreateUser /></LazyPage> },
+            ],
+          },
+          {
+            element: <ProtectedRoute requiredRole="sysadmin" />,
+            children: [{ path: '/admin/vault', element: <LazyPage><ProductVault /></LazyPage> }],
+          },
+        ],
+      },
+      { path: '/quote/preview/:id', element: <LazyPage><QuotePreview /></LazyPage> },
+    ],
+  },
+  { path: '*', element: <Navigate to="/login" replace /> },
+]);
+
+function App() {
+  return (
+    <QueryClientProvider client={queryClient}>
+      <ThemeProvider attribute="class" defaultTheme="system" enableSystem disableTransitionOnChange>
+        <AuthProvider>
+          <Toaster position="bottom-right" richColors />
+          <RouterProvider router={router} />
+        </AuthProvider>
+      </ThemeProvider>
+    </QueryClientProvider>
+  );
+}
+
+export default App;

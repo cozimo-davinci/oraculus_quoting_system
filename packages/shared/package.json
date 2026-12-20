@@ -1,0 +1,26 @@
+{
+  "name": "@sliding-doors/shared",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": "./src/index.ts",
+    "./pricing": "./src/pricing/index.ts",
+    "./contracts": "./src/contracts/index.ts",
+    "./catalog": "./src/catalog/standardLookup.ts",
+    "./svg": "./src/svg/renderDoorSvg.ts",
+    "./pdf-templates": "./src/pdf-templates/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "zod": "^4.3.6"
+  },
+  "devDependencies": {
+    "typescript": "^5.9.3",
+    "vitest": "^3.2.4"
+  }
+}

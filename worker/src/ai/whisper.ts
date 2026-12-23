@@ -21,8 +21,14 @@ function arrayBufferToBase64(buffer: ArrayBuffer): string {
   return btoa(chunks.join(''));
 }
 
-function resolveAudioMimeAndExt(rawMime: string): { mime: 'audio/webm' | 'audio/mp4' | 'audio/ogg'; ext: 'webm' | 'mp4' | 'ogg' } {
+function resolveAudioMimeAndExt(rawMime: string): {
+  mime: 'audio/webm' | 'audio/mp4' | 'audio/ogg' | 'audio/wav';
+  ext: 'webm' | 'mp4' | 'ogg' | 'wav';
+} {
   const lower = (rawMime || '').toLowerCase();
+  if (lower.includes('wav') || lower.includes('wave')) {
+    return { mime: 'audio/wav', ext: 'wav' };
+  }
   if (lower.includes('mp4') || lower.includes('m4a') || lower.includes('aac')) {
     return { mime: 'audio/mp4', ext: 'mp4' };
   }
@@ -34,6 +40,7 @@ function resolveAudioMimeAndExt(rawMime: string): { mime: 'audio/webm' | 'audio/
 
 function mimeFromAudioPath(path: string): string {
   const lower = path.toLowerCase();
+  if (lower.endsWith('.wav')) return 'audio/wav';
   if (lower.endsWith('.mp4')) return 'audio/mp4';
   if (lower.endsWith('.ogg')) return 'audio/ogg';
   return 'audio/webm';

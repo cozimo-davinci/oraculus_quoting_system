@@ -34,6 +34,7 @@ import { useSidebar } from '@/components/ui/sidebar';
 import { useAuth } from '@/context/AuthContext';
 import { readCopiedLineItem, saveCopiedLineItem, type CopiedLineItem } from '@/lib/lineItemClipboard';
 import { CopyToQuotesModal } from './CopyToQuotesModal';
+import { LetterLimit } from '@/components/ui/viora/letter-limit';
 import { toast } from 'sonner';
 
 interface OptionTabsWidgetProps {
@@ -356,12 +357,16 @@ function LineItemRow({
                                 />
                             </div>
                             <div className="flex flex-col gap-1">
-                                <label className="text-[11px] font-semibold text-muted-foreground">
-                                    Line Item Notes
-                                </label>
+                                <div className="flex items-center justify-between gap-2">
+                                    <label className="text-[11px] font-semibold text-muted-foreground">
+                                        Line Item Notes
+                                    </label>
+                                    <LetterLimit current={(tab.notes || '').length} max={1000} showFrom={1} />
+                                </div>
                                 <textarea
                                     value={tab.notes || ''}
                                     rows={2}
+                                    maxLength={1000}
                                     className="w-full rounded-lg border border-input bg-background px-2.5 py-1.5 text-sm text-foreground resize-none focus:outline-none focus:border-primary"
                                     placeholder="E.g. Add pet mesh..."
                                     onChange={(e) => onNotesChange(e.target.value)}

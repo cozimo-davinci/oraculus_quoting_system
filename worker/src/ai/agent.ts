@@ -44,7 +44,7 @@ const VOICE_BUCKET = 'ai-voice-notes';
 
 function isValidUserAudioPath(userId: string, path: string): boolean {
   const safeUser = userId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  return new RegExp(`^${safeUser}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.(webm|ogg|mp4)$`, 'i').test(
+  return new RegExp(`^${safeUser}/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.(webm|ogg|mp4|wav)$`, 'i').test(
     path
   );
 }

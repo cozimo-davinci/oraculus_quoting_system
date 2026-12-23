@@ -2,6 +2,7 @@ import React, { useEffect, useId, useRef } from 'react';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
+import { LetterLimit } from '@/components/ui/viora/letter-limit';
 import { Loader2 } from 'lucide-react';
 import { useDebounce } from 'use-debounce';
 import { useAddressSuggestions } from '@/app/hooks/useAddressSuggestions';
@@ -257,10 +258,14 @@ export function CustomerInfoFields({
       </div>
 
       <div className="space-y-1.5">
-        <Label htmlFor={notesId} className={labelCls}>General Project Notes (Shown on Page 1 of PDF)</Label>
+        <div className="flex items-center justify-between gap-2">
+          <Label htmlFor={notesId} className={labelCls}>General Project Notes (Shown on Page 1 of PDF)</Label>
+          <LetterLimit current={(values.notes || '').length} max={4000} showFrom={1} />
+        </div>
         <Textarea
           id={notesId}
           name="notes"
+          maxLength={4000}
           placeholder="Special delivery instructions, site access, or quote-wide terms..."
           value={values.notes}
           onChange={handleField}

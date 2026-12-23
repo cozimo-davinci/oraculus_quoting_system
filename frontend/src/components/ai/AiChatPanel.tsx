@@ -1,7 +1,6 @@
 import { useState, useRef, useEffect, useCallback } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
-  CheckCircle2,
   ExternalLink,
   FileText,
   DollarSign,
@@ -15,9 +14,7 @@ import {
   Save,
   Bot,
   FileInput,
-  Undo2,
   Square,
-  Clock,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import API from '@/services/api';
@@ -28,8 +25,37 @@ import { AiPrompt } from '@/components/ui/kokonut/ai-prompt';
 import { AiSuggestions } from '@/components/ui/kokonut/ai-suggestions';
 import { AiToolCalls, type ToolTraceItem } from '@/components/ui/kokonut/ai-tool-calls';
 import { AiReasoning } from '@/components/ui/kokonut/ai-reasoning';
+import { AiContextMeter } from '@/components/ui/kokonut/ai-context-meter';
+import { AiMessageQueue, type QueuedChatMessage } from '@/components/ui/kokonut/ai-message-queue';
+import { AiPlan } from '@/components/ui/kokonut/ai-plan';
+import { AiTerminal } from '@/components/ui/kokonut/ai-terminal';
+import { AiCheckpoint } from '@/components/ui/kokonut/ai-checkpoint';
+import { type ChatAttachmentItem } from '@/components/ui/kokonut/ai-attachment';
+import { AiUploadDropOverlay, parseAttachmentFiles } from '@/components/ui/kokonut/ai-upload';
 import { FluidOrb } from '@/components/ui/viora/fluid-orb';
 import { VoiceNote } from '@/components/ui/viora/voice-note';
+import { preprocessVoiceBlob } from '@/lib/audioPreprocess';
+
+interface InternalQueuedMessage extends QueuedChatMessage {
+  fullContent: string;
+  replyTo?: { id: string; role: 'user' | 'assistant'; content: string } | null;
+  pendingVoice?: { audioPath: string; durationSec: number | null; trimmedSeconds?: number } | null;
+}
+
+const MAX_QUEUED_MESSAGES = 5;
+const MAX_PROMPT_CHARS = 4000;
+
+function composeMessageWithAttachments(text: string, attachments: ChatAttachmentItem[]): string {
+  const base = text.trim();
+  if (attachments.length === 0) return base.slice(0, MAX_PROMPT_CHARS);
+  const attBlock = attachments
+    .map((a) => `[Attached Spec: ${a.name}]\n${a.textContent}`)
+    .join('\n\n');
+  const combined = base ? `${base}\n\n${attBlock}` : attBlock;
+  return combined.length > MAX_PROMPT_CHARS
+    ? `${combined.slice(0, MAX_PROMPT_CHARS - 16)}\n…[truncated]`
+    : combined;
+}
 
 export interface ProposalOptionPreview {
   tabName: string;
@@ -259,7 +285,14 @@ export function AiChatPanel({
 
   const [input, setInput] = useState('');
   const [replyTo, setReplyTo] = useState<{ id: string; role: 'user' | 'assistant'; content: string } | null>(null);
-  const [pendingVoice, setPendingVoice] = useState<{ audioPath: string; durationSec: number | null } | null>(null);
+  const [pendingVoice, setPendingVoice] = useState<{
+    audioPath: string;
+    durationSec: number | null;
+    trimmedSeconds?: number;
+  } | null>(null);
+  const [attachments, setAttachments] = useState<ChatAttachmentItem[]>([]);
+  const [isDragOver, setIsDragOver] = useState(false);
+  const [queuedMessages, setQueuedMessages] = useState<InternalQueuedMessage[]>([]);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [isCancelling, setIsCancelling] = useState(false);
   const [confirmingKey, setConfirmingKey] = useState<string | null>(null);
@@ -346,6 +379,8 @@ export function AiChatPanel({
   );
 
   useEffect(() => {
+    setQueuedMessages([]);
+    setAttachments([]);
     if (conversationId) {
       void fetchConversation(conversationId);
     } else {
@@ -463,49 +498,141 @@ export function AiChatPanel({
   };
 
   const isReadOnlyCalculator = mode === 'calculator-draft' && !canEditQuote;
+  const isComposerBlocked = isReadOnlyCalculator || (mode === 'calculator-draft' && isCalculatorDirty);
+
+  const handleFilesSelected = useCallback(
+    async (files: FileList | File[]) => {
+      if (isComposerBlocked) return;
+      const { added, errors } = await parseAttachmentFiles(files, attachments.length);
+      if (added.length > 0) {
+        setAttachments((prev) => [...prev, ...added]);
+        toast.success(
+          `Attached ${added.length} spec file${added.length === 1 ? '' : 's'} for Dalibor.`
+        );
+      }
+      for (const errMsg of errors) {
+        toast.warning(errMsg);
+      }
+    },
+    [attachments.length, isComposerBlocked]
+  );
+
+  const dispatchMessage = useCallback(
+    async (opts: {
+      content: string;
+      voice?: { audioPath: string; durationSec: number | null } | null;
+      reply?: { id: string; role: 'user' | 'assistant'; content: string } | null;
+    }) => {
+      setIsSubmitting(true);
+      setErrorBanner(null);
+      try {
+        const convId = await ensureConversation();
+        if (!convId) return;
+
+        const { data } = await API.post(`/ai/conversations/${encodeURIComponent(convId)}/messages`, {
+          content: opts.content,
+          ...(quoteId ? { quoteId } : {}),
+          ...(opts.voice ? { audioPath: opts.voice.audioPath, audioDurationSec: opts.voice.durationSec } : {}),
+          ...(opts.reply ? { replyTo: opts.reply } : {}),
+        });
+
+        if (data.userMessage) {
+          setMessages((prev) => [...prev, data.userMessage as ChatMessageItem]);
+        }
+        setActiveConv((prev) => (prev ? { ...prev, status: 'running', last_error: null } : prev));
+        onConversationUpdatedRef.current?.();
+      } catch (err: unknown) {
+        const axiosErr = err as { response?: { status?: number; data?: { error?: string } } };
+        if (axiosErr?.response?.status === 409) {
+          toast.info('Dalibor is still finishing the previous turn. Please wait a moment.');
+        } else {
+          setErrorBanner(axiosErr?.response?.data?.error || 'Failed to send message.');
+        }
+      } finally {
+        setIsSubmitting(false);
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [quoteId, activeConv?.id, mode]
+  );
 
   const handleSend = async (overrideText?: string) => {
-    const text = (overrideText ?? input).trim();
-    if (!text || isSubmitting || activeConv?.status === 'running' || isReadOnlyCalculator) return;
+    const rawText = overrideText !== undefined ? overrideText : input;
+    const activeAttachments = overrideText !== undefined ? [] : attachments;
+    const composed = composeMessageWithAttachments(rawText, activeAttachments);
+    if (!composed || isReadOnlyCalculator) return;
 
     if (mode === 'calculator-draft' && isCalculatorDirty) {
       toast.warning('Save your quote first so Dalibor reads your latest edits.');
       return;
     }
 
-    setIsSubmitting(true);
-    setErrorBanner(null);
-
-    try {
-      const convId = await ensureConversation();
-      if (!convId) return;
-
-      const { data } = await API.post(`/ai/conversations/${encodeURIComponent(convId)}/messages`, {
-        content: text,
-        ...(quoteId ? { quoteId } : {}),
-        ...(pendingVoice ? { audioPath: pendingVoice.audioPath, audioDurationSec: pendingVoice.durationSec } : {}),
-        ...(replyTo ? { replyTo } : {}),
-      });
-
-      if (data.userMessage) {
-        setMessages((prev) => [...prev, data.userMessage as ChatMessageItem]);
+    // If Dalibor is currently running, queue the follow-up message (up to 5)
+    if (isSubmitting || activeConv?.status === 'running') {
+      if (queuedMessages.length >= MAX_QUEUED_MESSAGES) {
+        toast.warning(`Queue is full (max ${MAX_QUEUED_MESSAGES} messages).`);
+        return;
       }
-      setActiveConv((prev) => (prev ? { ...prev, status: 'running', last_error: null } : prev));
+      const previewLabel =
+        rawText.trim() ||
+        activeAttachments.map((a) => a.name).join(', ');
+      setQueuedMessages((prev) => [
+        ...prev,
+        {
+          id: crypto.randomUUID(),
+          content: previewLabel,
+          fullContent: composed,
+          createdAt: Date.now(),
+          attachmentCount: activeAttachments.length,
+          hasVoice: Boolean(pendingVoice),
+          replyTo,
+          pendingVoice,
+        },
+      ]);
+      if (overrideText === undefined) {
+        setInput('');
+        setAttachments([]);
+        setReplyTo(null);
+        setPendingVoice(null);
+      }
+      toast.info('Message queued — will send automatically when Dalibor finishes.');
+      return;
+    }
+
+    const voiceToSend = overrideText === undefined ? pendingVoice : null;
+    const replyToSend = overrideText === undefined ? replyTo : null;
+    if (overrideText === undefined) {
       setInput('');
+      setAttachments([]);
       setReplyTo(null);
       setPendingVoice(null);
-      onConversationUpdated?.();
-    } catch (err: unknown) {
-      const axiosErr = err as { response?: { status?: number; data?: { error?: string } } };
-      if (axiosErr?.response?.status === 409) {
-        toast.info('Dalibor is still finishing the previous turn. Please wait a moment.');
-      } else {
-        setErrorBanner(axiosErr?.response?.data?.error || 'Failed to send message.');
-      }
-    } finally {
-      setIsSubmitting(false);
     }
+
+    await dispatchMessage({
+      content: composed,
+      voice: voiceToSend,
+      reply: replyToSend,
+    });
   };
+
+  // Auto-dispatch next queued message once Dalibor finishes its active turn
+  useEffect(() => {
+    if (
+      queuedMessages.length === 0 ||
+      isSubmitting ||
+      activeConv?.status !== 'idle' ||
+      isComposerBlocked
+    ) {
+      return;
+    }
+    const [nextItem, ...rest] = queuedMessages;
+    setQueuedMessages(rest);
+    void dispatchMessage({
+      content: nextItem.fullContent,
+      voice: nextItem.pendingVoice ?? null,
+      reply: nextItem.replyTo ?? null,
+    });
+  }, [queuedMessages, isSubmitting, activeConv?.status, isComposerBlocked, dispatchMessage]);
 
   const handleRetry = async () => {
     if (!activeConv?.id || activeConv.status === 'running' || isReadOnlyCalculator) return;
@@ -589,10 +716,11 @@ export function AiChatPanel({
 
         setIsTranscribing(true);
         try {
-          const ext = preferredMime.includes('mp4') ? 'mp4' : 'webm';
+          const fallbackExt = preferredMime.includes('mp4') ? 'mp4' : 'webm';
+          const processed = await preprocessVoiceBlob(blob, fallbackExt, durationSec);
           const fd = new FormData();
-          fd.append('audio', blob, `voice.${ext}`);
-          fd.append('durationSec', String(durationSec));
+          fd.append('audio', processed.blob, `voice.${processed.ext}`);
+          fd.append('durationSec', String(processed.durationSec));
           const { data } = await API.post('/ai/transcribe', fd, {
             headers: { 'Content-Type': 'multipart/form-data' },
             timeout: 60_000,
@@ -604,8 +732,12 @@ export function AiChatPanel({
           if (data?.audioPath) {
             setPendingVoice({
               audioPath: String(data.audioPath),
-              durationSec: typeof data.durationSec === 'number' ? data.durationSec : durationSec,
+              durationSec: typeof data.durationSec === 'number' ? data.durationSec : processed.durationSec,
+              trimmedSeconds: processed.trimmedSeconds,
             });
+          }
+          if (processed.wasPreprocessed && processed.trimmedSeconds >= 0.4) {
+            toast.success(`Trimmed ${processed.trimmedSeconds.toFixed(1)}s of silence before transcribing.`);
           }
           if (!transcript) {
             toast.warning('No speech detected. Please try speaking closer to the microphone.');
@@ -738,8 +870,29 @@ export function AiChatPanel({
   const suggestions = mode === 'calculator-draft' ? CALCULATOR_SUGGESTIONS : STANDALONE_SUGGESTIONS;
 
   return (
-    <div className="relative flex flex-col h-full w-full overflow-hidden bg-background text-foreground">
+    <div
+      className="relative flex flex-col h-full w-full overflow-hidden bg-background text-foreground"
+      onDragOver={(e) => {
+        if (isComposerBlocked) return;
+        if (Array.from(e.dataTransfer.types || []).includes('Files')) {
+          e.preventDefault();
+          setIsDragOver(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget.contains(e.relatedTarget as Node | null)) return;
+        setIsDragOver(false);
+      }}
+      onDrop={(e) => {
+        e.preventDefault();
+        setIsDragOver(false);
+        if (!isComposerBlocked && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+          void handleFilesSelected(e.dataTransfer.files);
+        }
+      }}
+    >
       <DotField />
+      <AiUploadDropOverlay visible={isDragOver} />
 
       {/* Read-Only / Locked Banner for Embedded Calculator Drawer */}
       {isReadOnlyCalculator && (
@@ -836,9 +989,27 @@ export function AiChatPanel({
             return (
               <div key={msg.id} className={`flex flex-col ${isUser ? 'items-end' : 'items-start'} max-w-3xl mx-auto w-full`}>
                 <div className={`group relative max-w-[88%] sm:max-w-[82%] space-y-2 ${isUser ? 'items-end' : 'items-start'}`}>
-                  {/* Persisted Reasoning & Tool Trace (Assistant only) */}
+                  {/* Persisted Reasoning, Plan, Tool Trace & Terminal Console (Assistant only) */}
                   {!isUser && msg.reasoning && <AiReasoning reasoning={msg.reasoning} />}
-                  {!isUser && msg.toolTrace && msg.toolTrace.length > 0 && <AiToolCalls traces={msg.toolTrace} />}
+                  {!isUser && msg.toolTrace && msg.toolTrace.length > 0 && (
+                    <div className="space-y-1.5">
+                      {msg.toolTrace.length >= 2 && (
+                        <AiPlan
+                          title="Completed Quoting Plan"
+                          defaultExpanded={false}
+                          steps={msg.toolTrace.map((t, i) => ({
+                            id: `${msg.id}-step-${i}`,
+                            label: t.summary || t.name,
+                            detail: t.name,
+                            status: t.status,
+                            durationMs: t.durationMs,
+                          }))}
+                        />
+                      )}
+                      <AiToolCalls traces={msg.toolTrace} />
+                      <AiTerminal traces={msg.toolTrace} />
+                    </div>
+                  )}
 
                   {/* Message Bubble */}
                   <div
@@ -988,20 +1159,15 @@ export function AiChatPanel({
                           ))}
                         </div>
 
-                        {/* Proposal Actions — mode-aware */}
+                        {/* Proposal Actions & Checkpoint State — mode-aware */}
                         <div className="px-4 py-3 bg-muted/35 border-t border-border flex flex-wrap items-center gap-2">
                           {proposal.reverted ? (
-                            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
-                              <Undo2 className="w-3.5 h-3.5" />
-                              {proposal.reverted.wasCreated
-                                ? 'Undone — created quote was removed.'
-                                : 'Undone — quote was restored to its previous version.'}
-                            </span>
+                            <AiCheckpoint
+                              status="reverted"
+                              wasCreated={proposal.reverted.wasCreated}
+                            />
                           ) : isExpired ? (
-                            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 dark:text-amber-300">
-                              <Clock className="w-3.5 h-3.5" />
-                              This proposal has expired. Ask Dalibor to generate a fresh quote.
-                            </span>
+                            <AiCheckpoint status="expired" />
                           ) : mode === 'calculator-draft' ? (
                             <Button
                               size="sm"
@@ -1017,54 +1183,22 @@ export function AiChatPanel({
                               Apply to Quote (Unsaved)
                             </Button>
                           ) : proposal.confirmed ? (
-                            <div className="flex flex-wrap items-center justify-between gap-2 w-full">
-                              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
-                                <CheckCircle2 className="w-4 h-4" />
-                                Saved (#{proposal.confirmed.quoteId.slice(0, 8).toUpperCase()})
-                              </span>
-                              <div className="flex flex-wrap items-center gap-2">
-                                <Button
-                                  size="xs"
-                                  variant="outline"
-                                  onClick={() => navigate(proposal.confirmed!.calculatorUrl)}
-                                >
-                                  <ExternalLink className="w-3.5 h-3.5 mr-1" /> Open in Calculator
-                                </Button>
-                                <Button
-                                  size="xs"
-                                  onClick={() =>
-                                    window.open(
-                                      `/quote/preview/${encodeURIComponent(proposal.confirmed!.quoteId)}${pdfSuffix}`,
-                                      '_blank'
-                                    )
-                                  }
-                                >
-                                  <FileText className="w-3.5 h-3.5 mr-1" /> View PDF
-                                </Button>
-                                <Button
-                                  size="xs"
-                                  variant="ghost"
-                                  disabled={
-                                    proposal.confirmed.canRevert === false ||
-                                    revertingProposalId === proposal.proposalId
-                                  }
-                                  title={
-                                    proposal.confirmed.canRevert === false
-                                      ? 'Quote was edited after Dalibor saved it'
-                                      : 'Undo Dalibor changes'
-                                  }
-                                  onClick={() => void handleRevertProposal(proposal.proposalId)}
-                                  className="text-muted-foreground hover:text-foreground"
-                                >
-                                  {revertingProposalId === proposal.proposalId ? (
-                                    <Loader2 className="w-3.5 h-3.5 mr-1 animate-spin" />
-                                  ) : (
-                                    <Undo2 className="w-3.5 h-3.5 mr-1" />
-                                  )}
-                                  Undo Dalibor Changes
-                                </Button>
-                              </div>
-                            </div>
+                            <AiCheckpoint
+                              status="saved"
+                              quoteId={proposal.confirmed.quoteId}
+                              version={proposal.confirmed.postVersion}
+                              wasCreated={proposal.confirmed.wasCreated}
+                              canRevert={proposal.confirmed.canRevert !== false}
+                              isReverting={revertingProposalId === proposal.proposalId}
+                              onOpenCalculator={() => navigate(proposal.confirmed!.calculatorUrl)}
+                              onViewPdf={() =>
+                                window.open(
+                                  `/quote/preview/${encodeURIComponent(proposal.confirmed!.quoteId)}${pdfSuffix}`,
+                                  '_blank'
+                                )
+                              }
+                              onRevert={() => void handleRevertProposal(proposal.proposalId)}
+                            />
                           ) : (
                             <>
                               <Button
@@ -1130,11 +1264,11 @@ export function AiChatPanel({
           })
         )}
 
-        {/* Live Progress Indicator */}
+        {/* Live Progress Indicator + Structured Execution Plan */}
         {activeConv?.status === 'running' && (
           <div className="flex items-start gap-3 max-w-3xl mx-auto w-full">
             <FluidOrb state="thinking" size="sm" className="mt-0.5" />
-            <div className="rounded-2xl bg-card border border-border px-4 py-3 text-xs text-foreground shadow-2xs space-y-2 max-w-[85%] sm:max-w-[75%]">
+            <div className="rounded-2xl bg-card border border-border px-4 py-3 text-xs text-foreground shadow-2xs space-y-2.5 max-w-[85%] sm:max-w-[78%] w-full">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex items-center gap-2 min-w-0">
                   <Bot className="w-3.5 h-3.5 text-primary animate-pulse shrink-0" />
@@ -1155,20 +1289,17 @@ export function AiChatPanel({
                 </Button>
               </div>
               {activeConv.progress?.steps && activeConv.progress.steps.length > 0 && (
-                <div className="border-t border-border/70 pt-2 space-y-1">
-                  {activeConv.progress.steps.map((st) => (
-                    <div key={st.id} className="flex items-start gap-2 text-[11px] text-muted-foreground">
-                      {st.status === 'running' ? (
-                        <Loader2 className="w-3 h-3 animate-spin text-primary shrink-0 mt-0.5" />
-                      ) : st.status === 'ok' ? (
-                        <CheckCircle2 className="w-3 h-3 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5" />
-                      ) : (
-                        <AlertCircle className="w-3 h-3 text-destructive shrink-0 mt-0.5" />
-                      )}
-                      <span className="truncate">{st.summary || st.label}</span>
-                    </div>
-                  ))}
-                </div>
+                <AiPlan
+                  title="Live Quoting Plan"
+                  defaultExpanded
+                  steps={activeConv.progress.steps.map((st) => ({
+                    id: st.id,
+                    label: st.summary || st.label,
+                    detail: st.tool,
+                    status: st.status,
+                    durationMs: st.durationMs,
+                  }))}
+                />
               )}
             </div>
           </div>
@@ -1177,29 +1308,52 @@ export function AiChatPanel({
         <div ref={scrollEndRef} />
       </div>
 
-      {/* Bottom Floating Claude Duet Composer */}
+      {/* Bottom Floating Claude Duet Composer + Message Queue + Context Meter */}
       <div className="relative z-10 px-3 sm:px-4 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:pb-4 pt-2 max-w-3xl mx-auto w-full shrink-0">
+        <AiMessageQueue
+          items={queuedMessages}
+          onRemove={(id) => setQueuedMessages((prev) => prev.filter((item) => item.id !== id))}
+          onMoveToFront={(id) =>
+            setQueuedMessages((prev) => {
+              const idx = prev.findIndex((i) => i.id === id);
+              if (idx <= 0) return prev;
+              const next = [...prev];
+              const [moved] = next.splice(idx, 1);
+              next.unshift(moved);
+              return next;
+            })
+          }
+          onClearAll={() => setQueuedMessages([])}
+        />
+
         <AiPrompt
           value={input}
           onChange={setInput}
           onSubmit={() => void handleSend()}
-          isRunning={isRunning || isReadOnlyCalculator || (mode === 'calculator-draft' && isCalculatorDirty)}
+          isRunning={isRunning}
+          isBlocked={isComposerBlocked}
+          canQueue={!isComposerBlocked}
           isRecording={isRecording}
           isTranscribing={isTranscribing}
           recordingSeconds={recordingSeconds}
           onToggleRecording={() => {
-            if (!isReadOnlyCalculator) void handleToggleRecording();
+            if (!isComposerBlocked) void handleToggleRecording();
           }}
           replyTo={replyTo}
           onCancelReply={() => setReplyTo(null)}
           pendingVoiceMeta={pendingVoice}
           onClearVoiceMeta={() => setPendingVoice(null)}
+          attachments={attachments}
+          onFilesSelected={(files) => void handleFilesSelected(files)}
+          onRemoveAttachment={(id) => setAttachments((prev) => prev.filter((a) => a.id !== id))}
+          contextSlot={<AiContextMeter messages={messages} draftText={input} />}
+          maxLength={MAX_PROMPT_CHARS}
           disabledHint={
             isReadOnlyCalculator
               ? 'This quote is read-only or locked by another editor'
               : mode === 'calculator-draft' && isCalculatorDirty
                 ? 'Save your quote above before sending to Dalibor'
-                : 'Dalibor is working — you can draft your next message...'
+                : 'Dalibor is working — press Enter to queue your next message'
           }
         />
       </div>

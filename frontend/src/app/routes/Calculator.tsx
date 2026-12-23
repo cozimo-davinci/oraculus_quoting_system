@@ -806,7 +806,11 @@ export default function Calculator() {
                 assignedToName={ownership.assignedToName}
                 presenceBadge={
                     <PresenceHeaderBadge
+                        hasLoaded={presence.hasLoaded}
+                        allViewers={presence.allViewers}
                         otherViewers={presence.otherViewers}
+                        recentVisitors={presence.recentVisitors}
+                        isHolder={presence.isHolder}
                         isLockedByAi={presence.isLockedByAi}
                         isLockedByOtherHuman={presence.isLockedByOtherHuman}
                         isLockedByOtherTab={presence.isLockedByOtherTab}

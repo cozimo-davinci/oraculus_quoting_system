@@ -1,7 +1,12 @@
 import { useEffect, useState, useRef, useCallback, useMemo } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
-import { PDF_GET_OPTIONS_THRESHOLD, type PricedOptionTab } from '@sliding-doors/shared';
+import {
+  PDF_GET_OPTIONS_THRESHOLD,
+  PDF_CHUNK_THRESHOLD,
+  type PricedOptionTab,
+} from '@sliding-doors/shared';
 import { renderQuoteHtml } from '@sliding-doors/shared/pdf-templates';
+import { renderChunkedQuotePdf, type ChunkMergeProgress } from '@/lib/chunkedPdfMerge';
 import { Button } from '@/components/ui/button';
 import {
   Download,
@@ -222,6 +227,7 @@ export default function QuotePreview() {
 
   const [isLoadingMeta, setIsLoadingMeta] = useState(true);
   const [isLoadingPdf, setIsLoadingPdf] = useState(true);
+  const [chunkProgress, setChunkProgress] = useState<ChunkMergeProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [pdfError, setPdfError] = useState<string | null>(null);
   const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
@@ -307,30 +313,92 @@ export default function QuotePreview() {
   }, [quoteId]);
 
   // 2. Render PDF bytes via Cloudflare Browser Run with AbortController + sequence guard
+  // Automatically switches to chunked cached rendering + client-side pdf-lib merge above PDF_CHUNK_THRESHOLD
+  // (or as automatic fallback if a single-pass render times out).
   const loadPdfBytes = useCallback(async (signal?: AbortSignal) => {
-    if (!quoteId) return;
+    if (!quoteId || !hydrated) return;
     const seq = ++pdfSeqRef.current;
     setIsLoadingPdf(true);
     setPdfError(null);
-    try {
-      const usePost = Boolean(selectedOptionIds && selectedOptionIds.length > PDF_GET_OPTIONS_THRESHOLD);
-      const pdfRes = usePost
-        ? await API.post(
+    setChunkProgress(null);
+
+    const activeOptionIds = (
+      selectedOptionIds && selectedOptionIds.length > 0
+        ? hydrated.options
+            .filter((o) => Boolean(o.tabId && selectedOptionIds.includes(o.tabId)))
+            .map((o) => String(o.tabId))
+        : hydrated.options.map((o) => String(o.tabId || ''))
+    ).filter(Boolean);
+
+    const runChunked = async () => {
+      const mergedBytes = await renderChunkedQuotePdf({
+        optionIds: activeOptionIds,
+        signal,
+        onProgress: (p) => {
+          if (seq === pdfSeqRef.current) setChunkProgress(p);
+        },
+        fetchChunk: async (chunkPayload) => {
+          const res = await API.post(
             `/quotes/${encodeURIComponent(quoteId)}/pdf`,
-            { optionIds: selectedOptionIds, includePricing, includeRepName },
-            { responseType: 'blob', timeout: 60_000, signal }
-          )
-        : await API.get(`/quotes/${encodeURIComponent(quoteId)}/pdf${buildPdfQueryString()}`, {
-            responseType: 'blob',
-            timeout: 60_000,
-            signal,
-          });
+            {
+              ...chunkPayload,
+              includePricing,
+              includeRepName,
+            },
+            { responseType: 'arraybuffer', timeout: 60_000, signal }
+          );
+          return res.data as ArrayBuffer;
+        },
+      });
       if (seq !== pdfSeqRef.current) return;
-      const nextUrl = window.URL.createObjectURL(new Blob([pdfRes.data], { type: 'application/pdf' }));
+      const mergedBuf = mergedBytes.buffer.slice(
+        mergedBytes.byteOffset,
+        mergedBytes.byteOffset + mergedBytes.byteLength
+      ) as ArrayBuffer;
+      const nextUrl = window.URL.createObjectURL(new Blob([mergedBuf], { type: 'application/pdf' }));
       setPdfBlobUrl((prev) => {
         if (prev) window.URL.revokeObjectURL(prev);
         return nextUrl;
       });
+    };
+
+    try {
+      if (activeOptionIds.length > PDF_CHUNK_THRESHOLD) {
+        await runChunked();
+        return;
+      }
+
+      try {
+        const usePost = Boolean(selectedOptionIds && selectedOptionIds.length > PDF_GET_OPTIONS_THRESHOLD);
+        const pdfRes = usePost
+          ? await API.post(
+              `/quotes/${encodeURIComponent(quoteId)}/pdf`,
+              { optionIds: selectedOptionIds, includePricing, includeRepName },
+              { responseType: 'blob', timeout: 60_000, signal }
+            )
+          : await API.get(`/quotes/${encodeURIComponent(quoteId)}/pdf${buildPdfQueryString()}`, {
+              responseType: 'blob',
+              timeout: 60_000,
+              signal,
+            });
+        if (seq !== pdfSeqRef.current) return;
+        const nextUrl = window.URL.createObjectURL(new Blob([pdfRes.data], { type: 'application/pdf' }));
+        setPdfBlobUrl((prev) => {
+          if (prev) window.URL.revokeObjectURL(prev);
+          return nextUrl;
+        });
+      } catch (singleErr: unknown) {
+        const maybeAxios = singleErr as { code?: string; name?: string; response?: { status?: number } };
+        const isTimeoutOrGateway =
+          maybeAxios.code === 'ECONNABORTED' ||
+          maybeAxios.response?.status === 504 ||
+          maybeAxios.response?.status === 524;
+        if (isTimeoutOrGateway && activeOptionIds.length > 5 && !signal?.aborted) {
+          await runChunked();
+          return;
+        }
+        throw singleErr;
+      }
     } catch (err: unknown) {
       const maybeAxios = err as { code?: string; name?: string; response?: { status?: number; data?: { error?: string } } };
       if (maybeAxios.code === 'ERR_CANCELED' || maybeAxios.name === 'CanceledError') return;
@@ -341,9 +409,12 @@ export default function QuotePreview() {
         setPdfError(maybeAxios.response?.data?.error || 'PDF download temporarily unavailable.');
       }
     } finally {
-      if (seq === pdfSeqRef.current) setIsLoadingPdf(false);
+      if (seq === pdfSeqRef.current) {
+        setIsLoadingPdf(false);
+        setChunkProgress(null);
+      }
     }
-  }, [quoteId, buildPdfQueryString, selectedOptionIds, includePricing, includeRepName]);
+  }, [quoteId, hydrated, buildPdfQueryString, selectedOptionIds, includePricing, includeRepName]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -474,7 +545,11 @@ export default function QuotePreview() {
         <div className="text-center space-y-2">
           <h2 className="text-lg sm:text-xl font-bold text-foreground">Rendering Latest Quote PDF</h2>
           <p className="text-sm text-muted-foreground animate-pulse">
-            Calculating live catalog prices and building vector drawings...
+            {chunkProgress
+              ? chunkProgress.phase === 'merging'
+                ? `Merging ${chunkProgress.totalChunks} PDF sections & numbering pages...`
+                : `Rendering section ${Math.min(chunkProgress.completedChunks + 1, chunkProgress.totalChunks)} of ${chunkProgress.totalChunks}...`
+              : 'Calculating live catalog prices and building vector drawings...'}
           </p>
         </div>
       </div>

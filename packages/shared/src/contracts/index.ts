@@ -296,10 +296,19 @@ export const CopyLineItemToQuotesSchema = z.object({
   option: OptionTabInputSchema,
 });
 
+export const PDF_CHUNK_SIZE = 15;
+export const PDF_CHUNK_THRESHOLD = 20;
+
 export const QuotePdfPostSchema = z.object({
   optionIds: z.array(z.string().min(1).max(80)).min(1).max(MAX_QUOTE_OPTIONS).optional(),
+  allOptionIds: z.array(z.string().min(1).max(80)).min(1).max(MAX_QUOTE_OPTIONS).optional(),
   includePricing: z.boolean().optional(),
   includeRepName: z.boolean().optional(),
+  chunkIndex: z.coerce.number().int().min(0).max(20).optional(),
+  totalChunks: z.coerce.number().int().min(1).max(20).optional(),
+  optionOffset: z.coerce.number().int().min(0).max(MAX_QUOTE_OPTIONS).optional(),
+  totalOptionsCount: z.coerce.number().int().min(1).max(MAX_QUOTE_OPTIONS).optional(),
+  suppressFooter: z.boolean().optional(),
 });
 
 export const ReassignQuoteSchema = z.object({
@@ -348,6 +357,13 @@ export interface QuoteLockInfo {
   takeoverAutoApproveAt: string | null;
 }
 
+export interface QuoteRecentVisitor {
+  userId: string;
+  fullName: string | null;
+  lastVisitedAt: string;
+  leftAt: string | null;
+}
+
 export interface QuotePresenceSnapshot {
   serverNow: string;
   canEdit: boolean;
@@ -355,6 +371,7 @@ export interface QuotePresenceSnapshot {
   isSameUserOtherTab: boolean;
   lock: QuoteLockInfo | null;
   viewers: QuotePresenceViewer[];
+  recentVisitors?: QuoteRecentVisitor[];
 }
 
 export const UpdateQuoteMetaSchema = z.object({

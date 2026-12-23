@@ -207,4 +207,73 @@ describe('Phase A PDF Templates — Spec Cleanup, Notes Placement, Bi-Part, RSO,
     expect(withRep).toContain('Sales Rep: Jane Doe');
     expect(withRep).toContain('HST (15%)');
   });
+
+  it('supports chunked PDF rendering (cover-only chunk 0, continuation chunks, closing grand total) and benchmarks 100-item HTML generation', () => {
+    const baseCapri = createDefaultQuoteConfig('Capri');
+    const baseAmalfi = createDefaultQuoteConfig('Amalfi');
+    const hundredInputs = Array.from({ length: 100 }, (_, i) => ({
+      tabId: `opt-${i + 1}`,
+      tabName: `Door ${i + 1}`,
+      config: i % 2 === 0 ? baseCapri : baseAmalfi,
+    }));
+
+    const startMs = Date.now();
+    const priced = priceQuoteOptions(hundredInputs);
+    const chunk0 = renderQuoteHtml({
+      quoteId: '88888888-8888-8888-8888-888888888888',
+      quoteName: '100-Door Tower Project',
+      notes: 'Deliver in phased batches.',
+      catalogVersion: priced.catalogVersion,
+      options: priced.options.slice(0, 15),
+      grandTotal: priced.grandTotal,
+      chunkIndex: 0,
+      totalChunks: 7,
+      optionOffset: 0,
+      totalOptionsCount: 100,
+      suppressFooter: true,
+    });
+    const chunk1 = renderQuoteHtml({
+      quoteId: '88888888-8888-8888-8888-888888888888',
+      quoteName: '100-Door Tower Project',
+      catalogVersion: priced.catalogVersion,
+      options: priced.options.slice(15, 30),
+      grandTotal: priced.grandTotal,
+      chunkIndex: 1,
+      totalChunks: 7,
+      optionOffset: 15,
+      totalOptionsCount: 100,
+      suppressFooter: true,
+    });
+    const chunkLast = renderQuoteHtml({
+      quoteId: '88888888-8888-8888-8888-888888888888',
+      quoteName: '100-Door Tower Project',
+      catalogVersion: priced.catalogVersion,
+      options: priced.options.slice(90, 100),
+      grandTotal: priced.grandTotal,
+      chunkIndex: 6,
+      totalChunks: 7,
+      optionOffset: 90,
+      totalOptionsCount: 100,
+      suppressFooter: true,
+    });
+    const elapsedMs = Date.now() - startMs;
+
+    // Chunk 0 has Hero + Notes + 100 Configurations badge, but omits Grand Total / Validity
+    expect(chunk0).toContain('100 Configurations');
+    expect(chunk0).toContain('Deliver in phased batches.');
+    expect(chunk0).not.toContain('Combined Grand Total');
+
+    // Continuation chunk omits Hero & starts cleanly at Option 16 without a leading blank page-break
+    expect(chunk1).not.toContain('class="hero"');
+    expect(chunk1).toContain('<div class="option-num">16</div>');
+    expect(chunk1).not.toContain('Combined Grand Total');
+
+    // Final chunk has Option 100 + Combined Grand Total (100 Options) + Validity
+    expect(chunkLast).toContain('<div class="option-num">100</div>');
+    expect(chunkLast).toContain('Combined Grand Total (100 Options');
+    expect(chunkLast).toContain('This quote is valid for 14 days');
+
+    // Performance budget: pricing + chunk HTML renders well under 2 seconds even in CI/dev
+    expect(elapsedMs).toBeLessThan(2000);
+  });
 });

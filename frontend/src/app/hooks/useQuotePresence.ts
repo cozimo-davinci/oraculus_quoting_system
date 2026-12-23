@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { toast } from 'sonner';
-import type { QuotePresenceSnapshot, QuotePresenceViewer } from '@sliding-doors/shared';
+import type { QuotePresenceSnapshot, QuotePresenceViewer, QuoteRecentVisitor } from '@sliding-doors/shared';
 import API, { isAuthRedirectInProgress } from '@/services/api';
 
 const TAB_SESSION_STORAGE_KEY = 'sd_tab_session_id';
@@ -48,7 +48,9 @@ export interface UseQuotePresenceReturn {
   isPendingOutgoingTakeover: boolean;
   takeoverSecondsLeft: number | null;
   lockEpoch: number | null;
+  allViewers: QuotePresenceViewer[];
   otherViewers: QuotePresenceViewer[];
+  recentVisitors: QuoteRecentVisitor[];
   isActionLoading: boolean;
   requestTakeover: () => Promise<QuotePresenceSnapshot | null>;
   approveTakeover: () => Promise<QuotePresenceSnapshot | null>;
@@ -452,6 +454,9 @@ export function useQuotePresence({
   }, [performAction]);
   const refreshPresence = useCallback(() => sendHeartbeat(canEditRef.current), [sendHeartbeat]);
 
+  const allViewers = useMemo(() => snapshot?.viewers ?? [], [snapshot?.viewers]);
+  const recentVisitors = useMemo(() => snapshot?.recentVisitors ?? [], [snapshot?.recentVisitors]);
+
   return {
     sessionId,
     snapshot,
@@ -464,7 +469,9 @@ export function useQuotePresence({
     isPendingOutgoingTakeover,
     takeoverSecondsLeft,
     lockEpoch: lock?.lockEpoch ?? null,
+    allViewers,
     otherViewers,
+    recentVisitors,
     isActionLoading,
     requestTakeover,
     approveTakeover,

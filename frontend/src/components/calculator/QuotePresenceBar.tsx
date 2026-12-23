@@ -1,3 +1,4 @@
+import { Popover } from 'radix-ui';
 import {
   AlertDialog,
   AlertDialogContent,
@@ -7,10 +8,11 @@ import {
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { Button } from '@/components/ui/button';
-import type { QuoteLockInfo, QuotePresenceViewer } from '@sliding-doors/shared';
+import type { QuoteLockInfo, QuotePresenceViewer, QuoteRecentVisitor } from '@sliding-doors/shared';
 import {
   Bot,
   Check,
+  Clock,
   CopyPlus,
   Hand,
   Loader2,
@@ -22,6 +24,18 @@ import {
   X,
 } from 'lucide-react';
 
+function formatRelativeAgo(iso: string | null | undefined): string {
+  if (!iso) return 'recently';
+  const ms = Date.now() - new Date(iso).getTime();
+  if (!Number.isFinite(ms) || ms < 45_000) return 'just now';
+  const mins = Math.floor(ms / 60_000);
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.floor(mins / 60);
+  if (hrs < 24) return `${hrs}h ago`;
+  const days = Math.floor(hrs / 24);
+  return `${days}d ago`;
+}
+
 function getInitials(name: string | null): string {
   if (!name) return '?';
   const parts = name.trim().split(/\s+/).filter(Boolean);
@@ -31,23 +45,34 @@ function getInitials(name: string | null): string {
 }
 
 export function PresenceHeaderBadge({
+  hasLoaded = false,
+  allViewers = [],
   otherViewers,
+  recentVisitors = [],
+  isHolder = false,
   isLockedByAi,
   isLockedByOtherHuman,
   isLockedByOtherTab,
   lock,
 }: {
+  hasLoaded?: boolean;
+  allViewers?: QuotePresenceViewer[];
   otherViewers: QuotePresenceViewer[];
+  recentVisitors?: QuoteRecentVisitor[];
+  isHolder?: boolean;
   isLockedByAi: boolean;
   isLockedByOtherHuman: boolean;
   isLockedByOtherTab: boolean;
   lock: QuoteLockInfo | null;
 }) {
-  if (!isLockedByAi && otherViewers.length === 0 && !isLockedByOtherHuman && !isLockedByOtherTab) {
+  if (!hasLoaded && !isLockedByAi && otherViewers.length === 0 && !isLockedByOtherHuman && !isLockedByOtherTab) {
     return null;
   }
 
-  const viewerNames = otherViewers.map((v) => v.fullName || 'Teammate').join(', ');
+  const activeList = allViewers.length > 0 ? allViewers : otherViewers;
+  const displayAvatars = otherViewers.length > 0 ? otherViewers : activeList;
+  const totalActive = activeList.length;
+  const totalRecent = recentVisitors.length;
 
   return (
     <div className="inline-flex items-center gap-1.5 shrink-0">
@@ -81,24 +106,145 @@ export function PresenceHeaderBadge({
         </span>
       )}
 
-      {otherViewers.length > 0 && (
-        <span
-          className="inline-flex items-center gap-1 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-muted text-foreground border border-border"
-          title={`Also viewing: ${viewerNames}`}
-        >
-          <Users className="w-3 h-3 text-primary" />
-          <span className="flex -space-x-1">
-            {otherViewers.slice(0, 3).map((v) => (
-              <span
-                key={v.userId}
-                className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-primary/15 text-primary text-[9px] font-bold border border-background"
-              >
-                {getInitials(v.fullName)}
+      {(totalActive > 0 || totalRecent > 0) && (
+        <Popover.Root>
+          <Popover.Trigger asChild>
+            <button
+              type="button"
+              className="inline-flex items-center gap-1.5 text-[11px] font-semibold px-2 py-0.5 rounded-full bg-muted hover:bg-accent text-foreground border border-border transition-colors cursor-pointer"
+              title="View active and recent visitors"
+              aria-label="View active and recent quote visitors"
+            >
+              <span className="relative flex h-2 w-2 shrink-0">
+                <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75" />
+                <span className="relative inline-flex rounded-full h-2 w-2 bg-emerald-500" />
               </span>
-            ))}
-          </span>
-          <span>{otherViewers.length}</span>
-        </span>
+              {displayAvatars.length > 0 && (
+                <span className="flex -space-x-1">
+                  {displayAvatars.slice(0, 3).map((v) => (
+                    <span
+                      key={v.userId}
+                      className="inline-flex items-center justify-center w-4 h-4 rounded-full bg-primary/15 text-primary text-[9px] font-bold border border-background"
+                    >
+                      {getInitials(v.fullName)}
+                    </span>
+                  ))}
+                </span>
+              )}
+              <span>
+                {otherViewers.length > 0
+                  ? `${totalActive} active`
+                  : totalRecent > 0
+                    ? `You • ${totalRecent} recent`
+                    : 'You'}
+              </span>
+            </button>
+          </Popover.Trigger>
+          <Popover.Portal>
+            <Popover.Content
+              align="start"
+              sideOffset={6}
+              collisionPadding={12}
+              className="z-50 w-72 rounded-xl border border-border bg-popover text-popover-foreground shadow-xl p-3 space-y-3 animate-in fade-in-0 zoom-in-95"
+            >
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Users className="w-3.5 h-3.5 text-primary" />
+                    Currently Viewing ({totalActive})
+                  </span>
+                </div>
+                <div className="space-y-1 max-h-40 overflow-y-auto custom-scrollbar">
+                  {isLockedByAi && (
+                    <div className="flex items-center justify-between gap-2 rounded-lg bg-orange-500/10 border border-orange-500/25 px-2.5 py-1.5 text-xs">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="w-6 h-6 rounded-full bg-orange-500/20 text-orange-600 dark:text-orange-300 flex items-center justify-center shrink-0">
+                          <Bot className="w-3.5 h-3.5" />
+                        </span>
+                        <span className="font-semibold truncate">Dalibor AI</span>
+                      </div>
+                      <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-orange-500/20 text-orange-700 dark:text-orange-300 shrink-0">
+                        Editing
+                      </span>
+                    </div>
+                  )}
+                  {activeList.map((v) => {
+                    const isEditor =
+                      lock?.holderType === 'human' && lock.holderUserId === v.userId;
+                    return (
+                      <div
+                        key={v.userId}
+                        className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs hover:bg-muted/60"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="relative inline-flex items-center justify-center w-6 h-6 rounded-full bg-primary/15 text-primary text-[10px] font-bold shrink-0">
+                            {getInitials(v.fullName)}
+                            <span className="absolute -bottom-0.5 -right-0.5 w-2 h-2 rounded-full bg-emerald-500 ring-1 ring-popover" />
+                          </span>
+                          <div className="min-w-0">
+                            <div className="font-semibold text-foreground truncate">
+                              {v.fullName || 'Teammate'}
+                              {v.isSelf ? ' (You)' : ''}
+                            </div>
+                            {v.sessionCount > 1 && (
+                              <div className="text-[10px] text-muted-foreground">
+                                {v.sessionCount} open tabs
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                        {isEditor ? (
+                          <span className="text-[10px] font-bold uppercase px-1.5 py-0.5 rounded bg-primary/15 text-primary shrink-0">
+                            {v.isSelf && !isHolder ? 'Other Tab' : 'Editor'}
+                          </span>
+                        ) : (
+                          <span className="text-[10px] font-medium text-muted-foreground shrink-0">
+                            Viewing
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="border-t border-border pt-2.5 space-y-1.5">
+                <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-muted-foreground">
+                  <Clock className="w-3.5 h-3.5" />
+                  Recently Visited ({totalRecent})
+                </div>
+                {recentVisitors.length === 0 ? (
+                  <p className="text-[11px] text-muted-foreground px-1 py-1">
+                    No other teammates have visited in the last 7 days.
+                  </p>
+                ) : (
+                  <div className="space-y-1 max-h-40 overflow-y-auto custom-scrollbar">
+                    {recentVisitors.map((rv) => (
+                      <div
+                        key={rv.userId}
+                        className="flex items-center justify-between gap-2 rounded-lg px-2 py-1.5 text-xs"
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-muted text-muted-foreground text-[10px] font-bold shrink-0">
+                            {getInitials(rv.fullName)}
+                          </span>
+                          <span className="font-medium text-foreground truncate">
+                            {rv.fullName || 'Teammate'}
+                          </span>
+                        </div>
+                        <span className="text-[10px] text-muted-foreground shrink-0 whitespace-nowrap">
+                          {rv.leftAt
+                            ? `Left ${formatRelativeAgo(rv.leftAt)}`
+                            : `Seen ${formatRelativeAgo(rv.lastVisitedAt)}`}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </Popover.Content>
+          </Popover.Portal>
+        </Popover.Root>
       )}
     </div>
   );

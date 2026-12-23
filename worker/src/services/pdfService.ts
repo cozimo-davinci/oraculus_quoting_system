@@ -46,9 +46,9 @@ export async function renderQuotePdfBytes(
     printBackground: true,
     preferCSSPageSize: false, // M8: allow margin.bottom (46px) to render footerTemplate cleanly
     margin: { top: '20px', bottom: '46px', left: '20px', right: '20px' },
-    displayHeaderFooter: true,
+    displayHeaderFooter: !input.suppressFooter,
     headerTemplate: '<div></div>',
-    footerTemplate: PDF_FOOTER_TEMPLATE,
+    footerTemplate: input.suppressFooter ? '<div></div>' : PDF_FOOTER_TEMPLATE,
   };
 
   const hash = await sha256Hex(

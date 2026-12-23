@@ -38,6 +38,12 @@ export interface RenderQuotePdfInput {
   salesRepName?: string;
   /** Optional live HST rate (defaults to 0.13 -> 13%). */
   hstRate?: number;
+  /** Optional chunked PDF parameters for large (20..100 option) quotes merged via pdf-lib. */
+  chunkIndex?: number;
+  totalChunks?: number;
+  optionOffset?: number;
+  totalOptionsCount?: number;
+  suppressFooter?: boolean;
 }
 
 export function escapeHtml(value: unknown): string {
@@ -230,7 +236,8 @@ function renderOptionBlock(
   idx: number,
   totalOptions: number,
   includePricing: boolean,
-  hstPctLabel: string
+  hstPctLabel: string,
+  suppressLeadingBreak = false
 ): string {
   const c = opt.config;
   const pb = opt.priceBreakdown;
@@ -371,7 +378,7 @@ function renderOptionBlock(
     : [];
 
   return `
-    ${totalOptions > 1 ? '<div class="page-break"></div>' : ''}
+    ${totalOptions > 1 && !suppressLeadingBreak ? '<div class="page-break"></div>' : ''}
     <div class="section">
       ${
         totalOptions > 1
@@ -445,7 +452,12 @@ function renderOptionBlock(
  */
 export function renderQuoteHtml(input: RenderQuotePdfInput): string {
   const includePricing = input.includePricing !== false;
-  const isMulti = input.options.length > 1;
+  const optionOffset = Math.max(0, input.optionOffset ?? 0);
+  const totalOptionsCount = Math.max(input.options.length, input.totalOptionsCount ?? input.options.length);
+  const isChunked = input.chunkIndex !== undefined && input.totalChunks !== undefined && input.totalChunks > 1;
+  const includeCover = !isChunked || input.chunkIndex === 0;
+  const includeClosing = !isChunked || input.chunkIndex === input.totalChunks! - 1;
+  const isMulti = totalOptionsCount > 1;
   const firstSeries = input.options[0]?.config.activeSeries || 'Capri';
   const firstProject = input.options[0]?.config.projectType === 'new' ? 'New Construction' : 'Renovation';
   const shortId = (input.quoteId || 'DRAFT').substring(0, 8).toUpperCase();
@@ -455,24 +467,14 @@ export function renderQuoteHtml(input: RenderQuotePdfInput): string {
   const hstRate = Number.isFinite(input.hstRate) ? Number(input.hstRate) : 0.13;
   const hstPctLabel = `${Number((hstRate * 100).toFixed(2))}%`;
 
-  return `<!DOCTYPE html>
-<html lang="en">
-<head>
-  <meta charset="UTF-8" />
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;" />
-  <title>${includePricing ? 'Quote' : 'Technical Specifications'} #${escapeHtml(shortId)}</title>
-  <style>${PRECOMPILED_PDF_CSS}</style>
-</head>
-<body>
-  ${renderSharedDoorSvgDefs({ idPrefix: 'pdf-door-shared' })}
-  <div class="doc-root">
-    <div class="hero">
+  const coverHtml = includeCover
+    ? `<div class="hero">
       <div class="hero-glow"></div>
       <div class="hero-top">
         <div>
           <div class="badge-row">
             <span class="badge badge-accent">${escapeHtml(isMulti ? (includePricing ? 'Multi-Option Quote' : 'Multi-Option Tech Specs') : `${firstSeries} Series`)}</span>
-            <span class="badge">${escapeHtml(isMulti ? `${input.options.length} Configurations` : firstProject)}</span>
+            <span class="badge">${escapeHtml(isMulti ? `${totalOptionsCount} Configurations` : firstProject)}</span>
             ${includePricing ? `<span class="badge">Catalog v${escapeHtml(input.catalogVersion)}</span>` : ''}
           </div>
           <h1>${escapeHtml(input.quoteName || (includePricing ? 'Door Quote' : 'Door Specifications'))}</h1>
@@ -508,28 +510,57 @@ export function renderQuoteHtml(input: RenderQuotePdfInput): string {
       trimmedNotes
         ? `<div class="notes-top-section"><div class="card"><div class="card-title">General Project Notes</div><div class="notes-box">${escapeHtml(trimmedNotes)}</div></div></div>`
         : ''
-    }
+    }`
+    : '';
 
-    ${input.options.map((opt, idx) => renderOptionBlock(opt, idx, input.options.length, includePricing, hstPctLabel)).join('')}
+  const optionsHtml = input.options
+    .map((opt, localIdx) =>
+      renderOptionBlock(
+        opt,
+        optionOffset + localIdx,
+        totalOptionsCount,
+        includePricing,
+        hstPctLabel,
+        !includeCover && localIdx === 0
+      )
+    )
+    .join('');
 
-    ${
-      includePricing && isMulti
-        ? `<div class="section no-break">
-            <div class="grand-banner">
-              <div>
-                <div class="grand-label">Combined Grand Total (${input.options.length} Options, incl. ${escapeHtml(hstPctLabel)} HST)</div>
+  const closingHtml = includeClosing
+    ? `${
+        includePricing && isMulti
+          ? `<div class="section no-break">
+              <div class="grand-banner">
+                <div>
+                  <div class="grand-label">Combined Grand Total (${totalOptionsCount} Options, incl. ${escapeHtml(hstPctLabel)} HST)</div>
+                </div>
+                <div class="grand-val">${money(input.grandTotal)}</div>
               </div>
-              <div class="grand-val">${money(input.grandTotal)}</div>
-            </div>
-          </div>`
-        : ''
-    }
+            </div>`
+          : ''
+      }
 
-    ${
-      includePricing
-        ? `<div class="validity">This quote is valid for 14 days from issue date.</div>`
-        : ''
-    }
+      ${
+        includePricing
+          ? `<div class="validity">This quote is valid for 14 days from issue date.</div>`
+          : ''
+      }`
+    : '';
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; img-src data:; font-src data:;" />
+  <title>${includePricing ? 'Quote' : 'Technical Specifications'} #${escapeHtml(shortId)}</title>
+  <style>${PRECOMPILED_PDF_CSS}</style>
+</head>
+<body>
+  ${renderSharedDoorSvgDefs({ idPrefix: 'pdf-door-shared' })}
+  <div class="doc-root">
+    ${coverHtml}
+    ${optionsHtml}
+    ${closingHtml}
   </div>
 </body>
 </html>`;

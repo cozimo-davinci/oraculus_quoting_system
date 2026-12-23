@@ -882,12 +882,22 @@ quoteRoutes.post('/:id/reassign', async (c) => {
   }
 });
 
+interface PdfChunkOptions {
+  allOptionIds?: string[] | null;
+  chunkIndex?: number;
+  totalChunks?: number;
+  optionOffset?: number;
+  totalOptionsCount?: number;
+  suppressFooter?: boolean;
+}
+
 async function handleQuotePdfExport(
   c: Context<{ Bindings: Env; Variables: AppVariables }>,
   quoteId: string,
   includePricing: boolean,
   selectedIds: string[] | null,
-  includeRepName: boolean
+  includeRepName: boolean,
+  chunkOpts?: PdfChunkOptions
 ) {
   const actor = c.get('actor')!;
   const requestId = c.get('requestId');
@@ -905,9 +915,19 @@ async function handleQuotePdfExport(
       return c.json({ error: 'No matching quote options found for PDF export' }, 400);
     }
 
-    const exportGrandTotal = selectedIds
-      ? Math.round(exportOptions.reduce((sum, opt) => sum + Number(opt.priceBreakdown?.total || 0), 0) * 100) / 100
-      : hydrated.liveTotal;
+    // For chunked exports, compute the authoritative Grand Total across all selected options (never client-supplied)
+    const grandTotalSourceOptions =
+      chunkOpts?.allOptionIds && chunkOpts.allOptionIds.length > 0
+        ? hydrated.options.filter((opt) => Boolean(opt.tabId && chunkOpts.allOptionIds!.includes(opt.tabId)))
+        : selectedIds
+          ? exportOptions
+          : hydrated.options;
+
+    const exportGrandTotal =
+      grandTotalSourceOptions.length === hydrated.options.length
+        ? hydrated.liveTotal
+        : Math.round(grandTotalSourceOptions.reduce((sum, opt) => sum + Number(opt.priceBreakdown?.total || 0), 0) * 100) /
+          100;
 
     let salesRepName: string | undefined;
     if (includeRepName && hydrated.quote.assignedTo) {
@@ -943,6 +963,11 @@ async function handleQuotePdfExport(
         grandTotal: exportGrandTotal,
         includePricing,
         salesRepName,
+        chunkIndex: chunkOpts?.chunkIndex,
+        totalChunks: chunkOpts?.totalChunks,
+        optionOffset: chunkOpts?.optionOffset,
+        totalOptionsCount: chunkOpts?.totalOptionsCount,
+        suppressFooter: chunkOpts?.suppressFooter,
       },
       requestId,
       origin,
@@ -997,7 +1022,16 @@ quoteRoutes.post('/:id/pdf', async (c) => {
     const includePricing = parsed.includePricing ?? parseIncludePricing(c.req.query('pricing'), c.req.query('mode'));
     const includeRepName = parsed.includeRepName ?? parseIncludeRepName(c.req.query('includeRepName') ?? c.req.query('rep'));
     const selectedIds = parsed.optionIds && parsed.optionIds.length > 0 ? Array.from(new Set(parsed.optionIds)) : null;
-    return handleQuotePdfExport(c, quoteId, includePricing, selectedIds, includeRepName);
+    const allOptionIds =
+      parsed.allOptionIds && parsed.allOptionIds.length > 0 ? Array.from(new Set(parsed.allOptionIds)) : null;
+    return handleQuotePdfExport(c, quoteId, includePricing, selectedIds, includeRepName, {
+      allOptionIds,
+      chunkIndex: parsed.chunkIndex,
+      totalChunks: parsed.totalChunks,
+      optionOffset: parsed.optionOffset,
+      totalOptionsCount: parsed.totalOptionsCount,
+      suppressFooter: parsed.suppressFooter,
+    });
   } catch (err) {
     if (err instanceof z.ZodError) {
       return c.json({ error: 'Invalid PDF export payload', issues: err.issues }, 400);

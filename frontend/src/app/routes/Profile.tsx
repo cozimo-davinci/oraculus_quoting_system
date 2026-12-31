@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
 import { Navigate, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   ArrowRight,
@@ -24,11 +24,16 @@ import {
   SUPPORTED_LANGUAGES,
   getDefaultPreferredLanguage,
   getLanguageLabel,
-  setPreferredLanguage,
+  setPreferredLanguageCache,
 } from '@/constants/languages';
 import { cn } from '@/lib/utils';
 
 type ProfileTab = 'account' | 'language';
+
+const SERIES_LABELS: Record<string, string> = {
+  Capri: 'Capri 3.0',
+  Amalfi: 'Amalfi 1.0',
+};
 
 function RoleBadge({ role }: { role: UserRole }) {
   if (role === 'sysadmin') {
@@ -63,12 +68,19 @@ export default function Profile() {
   const [fullNameInput, setFullNameInput] = useState(user?.fullName || '');
   const [isSavingName, setIsSavingName] = useState(false);
 
-  const [selectedLanguage, setSelectedLanguage] = useState<string>(() => getDefaultPreferredLanguage());
+  const [selectedLanguage, setSelectedLanguage] = useState<string>(() =>
+    getDefaultPreferredLanguage(user?.preferredLanguage)
+  );
+  const [isSavingLang, setIsSavingLang] = useState(false);
   const [languageSearch, setLanguageSearch] = useState('');
 
   useEffect(() => {
     setFullNameInput(user?.fullName || '');
   }, [user?.fullName]);
+
+  useEffect(() => {
+    setSelectedLanguage(getDefaultPreferredLanguage(user?.preferredLanguage));
+  }, [user?.preferredLanguage]);
 
   // Normalize invalid ?tab values back to ?tab=account cleanly
   useEffect(() => {
@@ -91,8 +103,9 @@ export default function Profile() {
     setSearchParams({ tab: normalized }, { replace: true });
   };
 
-  const handleSaveFullName = async () => {
-    if (isSavingName) return;
+  const handleSaveFullName = async (e?: FormEvent) => {
+    e?.preventDefault();
+    if (isSavingName || !nameChanged) return;
     setIsSavingName(true);
     try {
       await API.patch('/auth/me', { fullName: fullNameInput.trim() || null });
@@ -106,10 +119,24 @@ export default function Profile() {
     }
   };
 
-  const handleSelectLanguage = (code: string) => {
+  const handleSelectLanguage = async (code: string) => {
+    if (isSavingLang || code === selectedLanguage) return;
+    const prev = selectedLanguage;
     setSelectedLanguage(code);
-    setPreferredLanguage(code);
-    toast.success(`Preferred translation language set to ${getLanguageLabel(code)}.`);
+    setPreferredLanguageCache(code);
+    setIsSavingLang(true);
+    try {
+      await API.patch('/auth/me', { preferredLanguage: code });
+      await refreshUser();
+      toast.success(`Preferred translation language set to ${getLanguageLabel(code)}.`);
+    } catch (err: unknown) {
+      setSelectedLanguage(prev);
+      setPreferredLanguageCache(prev);
+      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error;
+      toast.error(msg || 'Failed to save preferred language.');
+    } finally {
+      setIsSavingLang(false);
+    }
   };
 
   const displaySource = user.fullName || user.email.split('@')[0] || 'U';
@@ -135,18 +162,11 @@ export default function Profile() {
 
   return (
     <div className="w-full max-w-4xl mx-auto min-w-0 space-y-5 pb-10">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-foreground">Profile &amp; Settings</h1>
-          <p className="text-sm text-muted-foreground mt-0.5">
-            Manage your account identity, product access, and language preferences.
-          </p>
-        </div>
-        <Button variant="outline" size="sm" onClick={() => navigate('/support')} className="gap-2">
-          <LifeBuoy className="h-4 w-4 text-primary" />
-          <span>{isSysAdmin ? 'Open Support Inbox' : 'Open Support Chat'}</span>
-          <ArrowRight className="h-3.5 w-3.5 text-muted-foreground" />
-        </Button>
+      <div>
+        <h1 className="text-2xl font-bold tracking-tight text-foreground">Profile &amp; Settings</h1>
+        <p className="text-sm text-muted-foreground mt-0.5">
+          Manage your account identity, product access, and language preferences.
+        </p>
       </div>
 
       <Tabs value={activeTab} onValueChange={handleTabChange} className="w-full space-y-4">
@@ -199,14 +219,17 @@ export default function Profile() {
                       variant="outline"
                       className="border-primary/30 bg-primary/10 text-primary font-semibold"
                     >
-                      {series === 'Capri' ? 'Capri 3.0' : 'Amalfi 1.0'}
+                      {SERIES_LABELS[series] ?? series}
                     </Badge>
                   ))}
                 </div>
               </div>
             </div>
 
-            <div className="pt-4 border-t border-border/70 flex flex-col sm:flex-row sm:items-end gap-2.5">
+            <form
+              onSubmit={(e) => void handleSaveFullName(e)}
+              className="pt-4 border-t border-border/70 flex flex-col sm:flex-row sm:items-end gap-2.5"
+            >
               <div className="space-y-1.5 flex-1 max-w-sm">
                 <label
                   htmlFor="profile-full-name"
@@ -224,16 +247,15 @@ export default function Profile() {
                 />
               </div>
               <Button
-                type="button"
+                type="submit"
                 size="sm"
                 disabled={isSavingName || !nameChanged}
-                onClick={() => void handleSaveFullName()}
                 className="h-9 px-4 w-fit font-semibold"
               >
                 {isSavingName ? <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" /> : null}
                 Save Name
               </Button>
-            </div>
+            </form>
             {!user.fullName && (
               <p className="text-xs text-amber-700 dark:text-amber-300">
                 Add your full name to enable &ldquo;Include sales rep name&rdquo; on exported PDFs and display your
@@ -271,10 +293,11 @@ export default function Profile() {
               <div>
                 <h2 className="text-base font-bold text-foreground">Preferred Language</h2>
                 <p className="text-xs text-muted-foreground mt-0.5">
-                  Used as the default target language when translating text and audio messages in Support Chat.
+                  Saved to your profile and synced across devices for Support Chat text and audio translations.
                 </p>
               </div>
-              <Badge variant="outline" className="border-primary/30 bg-primary/10 text-primary font-semibold">
+              <Badge variant="outline" className="border-primary/30 bg-primary/10 text-primary font-semibold gap-1.5">
+                {isSavingLang && <Loader2 className="h-3 w-3 animate-spin" />}
                 Current: {getLanguageLabel(selectedLanguage)}
               </Badge>
             </div>
@@ -282,7 +305,7 @@ export default function Profile() {
             <SearchInput
               value={languageSearch}
               onChange={setLanguageSearch}
-              placeholder="Filter 75+ languages..."
+              placeholder="Filter 76 languages..."
               collapsedWidth={220}
               expandedWidth={320}
               resultBadge={normalizedLangQuery ? filteredLanguages.length : null}
@@ -300,9 +323,11 @@ export default function Profile() {
                     <button
                       key={lang.code}
                       type="button"
-                      onClick={() => handleSelectLanguage(lang.code)}
+                      disabled={isSavingLang}
+                      aria-pressed={active}
+                      onClick={() => void handleSelectLanguage(lang.code)}
                       className={cn(
-                        'flex items-center justify-between rounded-xl border px-3 py-2.5 text-left transition-colors cursor-pointer',
+                        'flex items-center justify-between rounded-xl border px-3 py-2.5 text-left transition-colors cursor-pointer disabled:opacity-60',
                         active
                           ? 'border-primary bg-primary/10 text-foreground'
                           : 'border-border bg-background hover:bg-accent/60 text-foreground'

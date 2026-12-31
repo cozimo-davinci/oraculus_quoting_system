@@ -128,39 +128,61 @@ export async function runSupabaseKeepalive(env: Env, cron: string): Promise<Keep
     errors.push(`voice_gc_exception: ${(err as Error).message}`);
   }
 
-  // 4b. Safe SQL-verified orphan support-attachment GC (pending >24h, soft-deleted, or unlinked)
+  // 4b. Safe SQL-verified orphan support-attachment GC (up to 5 batches/run, 2h pending age, immediate deleted)
   try {
-    const { data: supportOrphans, error: supRpcErr } = await adminDb.rpc(
-      'find_unreferenced_support_attachments',
-      {
-        p_older_than_hours: 24,
-        p_limit: 100,
+    for (let batch = 0; batch < 5; batch++) {
+      const { data: supportOrphans, error: supRpcErr } = await adminDb.rpc(
+        'find_unreferenced_support_attachments',
+        {
+          p_older_than_hours: 2,
+          p_limit: 100,
+        }
+      );
+      if (supRpcErr || !Array.isArray(supportOrphans)) {
+        errors.push(`support_gc_rpc: ${supRpcErr?.message || 'Unexpected non-array response'}`);
+        break;
       }
-    );
-    if (supRpcErr || !Array.isArray(supportOrphans)) {
-      errors.push(`support_gc_rpc: ${supRpcErr?.message || 'Unexpected non-array response'}`);
-    } else {
       const rows = (supportOrphans as Array<{ path?: string; size_bytes?: number }>).filter(
         (r) => typeof r.path === 'string' && r.path.trim().length > 0
       );
       const paths = rows.map((r) => String(r.path).trim());
-      if (paths.length > 0) {
-        const { error: rmErr } = await adminDb.storage.from('support-attachments').remove(paths);
-        if (rmErr) {
-          errors.push(`support_gc_remove: ${rmErr.message}`);
-        } else {
-          supportOrphansRemoved = paths.length;
-          supportOrphanBytesFreed = rows.reduce((sum, r) => sum + Number(r.size_bytes || 0), 0);
-          await adminDb.from('support_attachments').delete().in('storage_path', paths);
-          logJson(paths.length >= 100 ? 'warn' : 'info', {
-            requestId,
-            event: 'support_orphan_swept',
-            count: supportOrphansRemoved,
-            bytesFreed: supportOrphanBytesFreed,
-            hitBatchCap: paths.length >= 100,
-          });
-        }
+      if (paths.length === 0) break;
+
+      const { error: rmErr } = await adminDb.storage.from('support-attachments').remove(paths);
+      if (rmErr) {
+        errors.push(`support_gc_remove: ${rmErr.message}`);
+        break;
       }
+
+      const { error: delRecErr } = await adminDb.rpc('delete_support_attachment_records', {
+        p_storage_paths: paths,
+      });
+      if (delRecErr) {
+        errors.push(`support_gc_db_delete: ${delRecErr.message}`);
+      }
+
+      supportOrphansRemoved += paths.length;
+      supportOrphanBytesFreed += rows.reduce((sum, r) => sum + Number(r.size_bytes || 0), 0);
+
+      if (paths.length < 100) break;
+    }
+
+    // Also prune DB-only abandoned pending/deleted rows that never reached storage.objects
+    const { error: abandonErr } = await adminDb.rpc('prune_abandoned_support_attachments', {
+      p_older_than_hours: 2,
+    });
+    if (abandonErr) {
+      errors.push(`support_gc_prune_abandoned: ${abandonErr.message}`);
+    }
+
+    if (supportOrphansRemoved > 0) {
+      logJson(supportOrphansRemoved >= 500 ? 'warn' : 'info', {
+        requestId,
+        event: 'support_orphan_swept',
+        count: supportOrphansRemoved,
+        bytesFreed: supportOrphanBytesFreed,
+        hitBatchCap: supportOrphansRemoved >= 500,
+      });
     }
   } catch (err) {
     errors.push(`support_gc_exception: ${(err as Error).message}`);

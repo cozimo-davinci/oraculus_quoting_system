@@ -60,6 +60,7 @@ authRoutes.post('/login', async (c) => {
         id: data.user.id,
         email: data.user.email,
         fullName: profile.fullName,
+        preferredLanguage: profile.preferredLanguage,
         role: profile.role,
         allowedSeries: profile.allowedSeries,
       },
@@ -93,6 +94,7 @@ authRoutes.get('/me', async (c) => {
         id: actor.userId,
         email: actor.email,
         fullName: actor.fullName ?? null,
+        preferredLanguage: actor.preferredLanguage ?? null,
         role: actor.role,
         allowedSeries: actor.allowedSeries,
       },
@@ -122,6 +124,7 @@ authRoutes.post('/refresh', async (c) => {
         id: actor.userId,
         email: actor.email,
         fullName: actor.fullName ?? null,
+        preferredLanguage: actor.preferredLanguage ?? null,
         role: actor.role,
         allowedSeries: actor.allowedSeries,
       },
@@ -138,7 +141,7 @@ authRoutes.post('/refresh', async (c) => {
   }
 });
 
-// PATCH /api/auth/me — allowlist update of caller's own full_name only (profiles RLS stays locked)
+// PATCH /api/auth/me — allowlist update of caller's own full_name and/or preferred_language
 authRoutes.patch('/me', async (c) => {
   try {
     const actor = await resolveActor(c, { allowInlineRefresh: false });
@@ -146,13 +149,25 @@ authRoutes.patch('/me', async (c) => {
       return c.json({ error: 'Unauthorized' }, 401);
     }
     const body = await c.req.json();
-    const { fullName } = UpdateOwnProfileSchema.parse(body);
-    const cleaned = fullName && fullName.trim().length > 0 ? fullName.trim() : null;
+    const parsed = UpdateOwnProfileSchema.parse(body);
+
+    const patchFields: Record<string, string | null> = {};
+    let nextFullName = actor.fullName ?? null;
+    let nextPreferredLang = actor.preferredLanguage ?? null;
+
+    if (parsed.fullName !== undefined) {
+      nextFullName = parsed.fullName && parsed.fullName.trim().length > 0 ? parsed.fullName.trim() : null;
+      patchFields.full_name = nextFullName;
+    }
+    if (parsed.preferredLanguage !== undefined) {
+      nextPreferredLang = parsed.preferredLanguage ?? null;
+      patchFields.preferred_language = nextPreferredLang;
+    }
 
     const adminDb = createAdminSupabase(c.env);
     const { error } = await adminDb
       .from('profiles')
-      .update({ full_name: cleaned })
+      .update(patchFields)
       .eq('id', actor.userId);
     if (error) {
       throw error;
@@ -164,7 +179,8 @@ authRoutes.patch('/me', async (c) => {
       user: {
         id: actor.userId,
         email: actor.email,
-        fullName: cleaned,
+        fullName: nextFullName,
+        preferredLanguage: nextPreferredLang,
         role: actor.role,
         allowedSeries: actor.allowedSeries,
       },

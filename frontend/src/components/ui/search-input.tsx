@@ -16,8 +16,8 @@ export interface SearchInputProps {
 
 /**
  * Compact, Motion-animated expanding search input.
- * Stays state-locked expanded whenever a search query is non-empty so active filters
- * are never hidden. Avoids SVG blur filters so typography stays sharp across browsers.
+ * Clamps width safely to 100% of its parent on narrow mobile screens, stays state-locked
+ * expanded while non-empty, and uses a touch-safe Clear button hit area.
  */
 export function SearchInput({
   value,
@@ -40,7 +40,7 @@ export function SearchInput({
     <motion.div
       initial={false}
       animate={{
-        width: isExpanded ? expandedWidth : collapsedWidth,
+        width: isExpanded ? `min(${expandedWidth}px, 100%)` : `min(${collapsedWidth}px, 100%)`,
       }}
       transition={
         prefersReducedMotion
@@ -48,7 +48,7 @@ export function SearchInput({
           : { type: 'spring', stiffness: 420, damping: 32, mass: 0.7 }
       }
       className={cn(
-        'relative flex items-center max-w-full rounded-xl border bg-card transition-colors duration-150',
+        'relative flex items-center min-w-0 max-w-full rounded-xl border bg-card transition-colors duration-150',
         isExpanded
           ? 'border-primary/50 ring-2 ring-primary/15 shadow-xs'
           : 'border-border hover:border-border/80',
@@ -83,13 +83,17 @@ export function SearchInput({
         aria-label={ariaLabel || placeholder}
         className={cn(
           'h-9 w-full min-w-0 bg-transparent pl-9 text-sm text-foreground placeholder:text-muted-foreground outline-none',
-          hasValue ? (resultBadge !== undefined && resultBadge !== null ? 'pr-20' : 'pr-9') : 'pr-3'
+          hasValue ? (resultBadge !== undefined && resultBadge !== null ? 'pr-24' : 'pr-10') : 'pr-3'
         )}
       />
 
       {hasValue && resultBadge !== undefined && resultBadge !== null && (
-        <span className="pointer-events-none absolute right-8 rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground tabular-nums">
+        <span
+          aria-live="polite"
+          className="pointer-events-none absolute right-9 rounded-md bg-muted px-1.5 py-0.5 text-[10px] font-semibold text-muted-foreground tabular-nums"
+        >
           {resultBadge}
+          <span className="sr-only"> matches</span>
         </span>
       )}
 
@@ -102,7 +106,7 @@ export function SearchInput({
             inputRef.current?.focus();
           }}
           aria-label="Clear search"
-          className="absolute right-2.5 flex h-5 w-5 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-muted hover:text-foreground cursor-pointer"
+          className="absolute right-1 flex h-7 w-7 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-muted hover:text-foreground cursor-pointer"
         >
           <X className="h-3.5 w-3.5" />
         </button>

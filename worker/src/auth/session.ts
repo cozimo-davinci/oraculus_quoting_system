@@ -40,7 +40,13 @@ const PROFILE_CACHE_TTL_MS = 45_000;
 const PROFILE_CACHE_MAX_ENTRIES = 2_000;
 const profileCache = new Map<
   string,
-  { role: UserRole; allowedSeries: ActiveDoorSeries[]; fullName: string | null; fetchedAt: number }
+  {
+    role: UserRole;
+    allowedSeries: ActiveDoorSeries[];
+    fullName: string | null;
+    preferredLanguage: string | null;
+    fetchedAt: number;
+  }
 >();
 
 export function invalidateProfileCache(userId?: string): void {
@@ -294,19 +300,29 @@ export async function fetchUserProfile(
   env: Env,
   userId: string,
   opts: { bypassCache?: boolean } = {}
-): Promise<{ role: UserRole; allowedSeries: ActiveDoorSeries[]; fullName: string | null }> {
+): Promise<{
+  role: UserRole;
+  allowedSeries: ActiveDoorSeries[];
+  fullName: string | null;
+  preferredLanguage: string | null;
+}> {
   const now = Date.now();
   if (!opts.bypassCache) {
     const cached = profileCache.get(userId);
     if (cached && now - cached.fetchedAt < PROFILE_CACHE_TTL_MS) {
-      return { role: cached.role, allowedSeries: [...cached.allowedSeries], fullName: cached.fullName };
+      return {
+        role: cached.role,
+        allowedSeries: [...cached.allowedSeries],
+        fullName: cached.fullName,
+        preferredLanguage: cached.preferredLanguage,
+      };
     }
   }
 
   const adminClient = createAdminSupabase(env);
   const { data, error } = await adminClient
     .from('profiles')
-    .select('role, allowed_series, full_name')
+    .select('role, allowed_series, full_name, preferred_language')
     .eq('id', userId)
     .maybeSingle();
 
@@ -321,15 +337,26 @@ export async function fetchUserProfile(
   const role = normalizeUserRole(data.role);
   const allowedSeries =
     role === 'sysadmin' ? [...ALL_ACTIVE_DOOR_SERIES] : normalizeAllowedSeries(data.allowed_series);
-  const fullName = typeof data.full_name === 'string' && data.full_name.trim().length > 0 ? data.full_name.trim() : null;
+  const fullName =
+    typeof data.full_name === 'string' && data.full_name.trim().length > 0 ? data.full_name.trim() : null;
+  const preferredLanguage =
+    typeof data.preferred_language === 'string' && data.preferred_language.trim().length > 0
+      ? data.preferred_language.trim()
+      : null;
 
   if (profileCache.size >= PROFILE_CACHE_MAX_ENTRIES) {
     const firstKey = profileCache.keys().next().value;
     if (firstKey) profileCache.delete(firstKey);
   }
-  profileCache.set(userId, { role, allowedSeries: [...allowedSeries], fullName, fetchedAt: Date.now() });
+  profileCache.set(userId, {
+    role,
+    allowedSeries: [...allowedSeries],
+    fullName,
+    preferredLanguage,
+    fetchedAt: Date.now(),
+  });
 
-  return { role, allowedSeries, fullName };
+  return { role, allowedSeries, fullName, preferredLanguage };
 }
 
 function isRefreshTokenAlreadyUsed(err: { code?: string; message?: string } | null | undefined): boolean {
@@ -363,6 +390,7 @@ export async function refreshActorFromCookie(
         userId: refreshed.user.id,
         email: refreshed.user.email,
         fullName: profile.fullName,
+        preferredLanguage: profile.preferredLanguage,
         role: profile.role,
         allowedSeries: profile.allowedSeries,
         accessToken,
@@ -411,6 +439,7 @@ export async function resolveActor(
           userId: cachedVerify.userId,
           email: cachedVerify.email,
           fullName: profile.fullName,
+          preferredLanguage: profile.preferredLanguage,
           role: profile.role,
           allowedSeries: profile.allowedSeries,
           accessToken,
@@ -435,6 +464,7 @@ export async function resolveActor(
             userId: data.user.id,
             email: data.user.email,
             fullName: profile.fullName,
+            preferredLanguage: profile.preferredLanguage,
             role: profile.role,
             allowedSeries: profile.allowedSeries,
             accessToken,

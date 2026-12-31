@@ -137,33 +137,50 @@ function handleFencedRpcResult(res: Record<string, unknown> | null): Record<stri
   return res;
 }
 
-/**
- * Converts a local YYYY-MM-DD calendar date in America/Toronto to exact UTC ISO bounds.
- */
-function torontoDateBoundsToUtc(yyyyMmDd: string): { startIso: string; endIso: string } {
-  const [yStr, mStr, dStr] = yyyyMmDd.split('-');
-  const y = Number(yStr);
-  const m = Number(mStr);
-  const d = Number(dStr);
-
-  // Determine the Toronto UTC offset at noon on that calendar date (handles EST -05:00 & EDT -04:00)
-  const probeUtc = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+function resolveTorontoOffsetMs(utcMs: number): number {
   const tzParts = new Intl.DateTimeFormat('en-US', {
     timeZone: 'America/Toronto',
     timeZoneName: 'shortOffset',
-  }).formatToParts(probeUtc);
+  }).formatToParts(new Date(utcMs));
   const offsetText = tzParts.find((p) => p.type === 'timeZoneName')?.value || 'GMT-5';
   const match = /GMT([+-])(\d{1,2})(?::?(\d{2}))?/.exec(offsetText);
   const sign = match?.[1] === '+' ? 1 : -1;
   const offsetHours = match ? Number(match[2]) : 5;
   const offsetMins = match?.[3] ? Number(match[3]) : 0;
-  const offsetMs = sign * (offsetHours * 60 + offsetMins) * 60_000;
+  return sign * (offsetHours * 60 + offsetMins) * 60_000;
+}
 
-  const startUtcMs = Date.UTC(y, m - 1, d, 0, 0, 0, 0) - offsetMs;
-  const endUtcMs = Date.UTC(y, m - 1, d, 23, 59, 59, 999) - offsetMs;
+/**
+ * Converts a local YYYY-MM-DD calendar date in America/Toronto into a DST-safe half-open UTC range
+ * `[startIso, nextDayStartIso)`. Returns null on impossible calendar dates (e.g. 2026-02-31).
+ */
+function torontoDateBoundsToUtc(yyyyMmDd: string): { startIso: string; nextDayStartIso: string } | null {
+  const [yStr, mStr, dStr] = yyyyMmDd.split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  if (!Number.isInteger(y) || y < 2000 || y > 2100 || !Number.isInteger(m) || !Number.isInteger(d)) {
+    return null;
+  }
+
+  const check = new Date(Date.UTC(y, m - 1, d));
+  if (check.getUTCFullYear() !== y || check.getUTCMonth() !== m - 1 || check.getUTCDate() !== d) {
+    return null;
+  }
+
+  // Probe at 05:00Z (00:00 EST / 01:00 EDT — always before any 02:00 AM DST transition)
+  const startOffsetMs = resolveTorontoOffsetMs(Date.UTC(y, m - 1, d, 5, 0, 0));
+  const nextDate = new Date(Date.UTC(y, m - 1, d + 1));
+  const ny = nextDate.getUTCFullYear();
+  const nm = nextDate.getUTCMonth() + 1;
+  const nd = nextDate.getUTCDate();
+  const nextOffsetMs = resolveTorontoOffsetMs(Date.UTC(ny, nm - 1, nd, 5, 0, 0));
+
+  const startUtcMs = Date.UTC(y, m - 1, d, 0, 0, 0, 0) - startOffsetMs;
+  const nextDayStartUtcMs = Date.UTC(ny, nm - 1, nd, 0, 0, 0, 0) - nextOffsetMs;
   return {
     startIso: new Date(startUtcMs).toISOString(),
-    endIso: new Date(endUtcMs).toISOString(),
+    nextDayStartIso: new Date(nextDayStartUtcMs).toISOString(),
   };
 }
 
@@ -192,8 +209,10 @@ export const QuoteService = {
     } = {}
   ) {
     const startedAt = Date.now();
-    const page = Math.max(1, opts.page || 1);
-    const limit = Math.min(50, Math.max(1, opts.limit || 20));
+    const rawPage = Number(opts.page);
+    const rawLimit = Number(opts.limit);
+    const page = Number.isFinite(rawPage) ? Math.max(1, Math.trunc(rawPage)) : 1;
+    const limit = Number.isFinite(rawLimit) ? Math.min(50, Math.max(1, Math.trunc(rawLimit))) : 20;
     const from = (page - 1) * limit;
     const to = from + limit - 1;
 
@@ -213,9 +232,9 @@ export const QuoteService = {
       .order('id', { ascending: false })
       .range(from, to);
 
-    if (opts.status && opts.status !== 'all') {
+    if (opts.status === 'draft' || opts.status === 'saved') {
       query = query.eq('status', opts.status);
-    } else if (!opts.status) {
+    } else if (opts.status !== 'all') {
       query = query.eq('status', 'saved');
     }
 
@@ -229,8 +248,10 @@ export const QuoteService = {
     }
 
     if (opts.date && ISO_DATE_REGEX.test(opts.date.trim())) {
-      const { startIso, endIso } = torontoDateBoundsToUtc(opts.date.trim());
-      query = query.gte('updated_at', startIso).lte('updated_at', endIso);
+      const bounds = torontoDateBoundsToUtc(opts.date.trim());
+      if (bounds) {
+        query = query.gte('updated_at', bounds.startIso).lt('updated_at', bounds.nextDayStartIso);
+      }
     }
 
     if (opts.search && opts.search.trim().length > 0) {

@@ -1,14 +1,17 @@
 import { useQuery } from '@tanstack/react-query';
 import {
+  AlertTriangle,
   ExternalLink,
   FileText,
   Image as ImageIcon,
   Link2,
   Loader2,
+  RefreshCw,
   Volume2,
 } from 'lucide-react';
 import API from '@/services/api';
 import { formatBytes } from '@/lib/supportUpload';
+import { Button } from '@/components/ui/button';
 import {
   Dialog,
   DialogContent,
@@ -18,6 +21,15 @@ import {
 } from '@/components/ui/dialog';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { VoiceNote } from '@/components/ui/viora/voice-note';
+
+function isSafeHttpUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
 
 interface SharedAttachment {
   id: string;
@@ -58,7 +70,7 @@ export function SupportSharedMediaDialog({
   threadUserId,
   threadTitle,
 }: SupportSharedMediaDialogProps) {
-  const { data, isLoading } = useQuery<SharedMediaResponse>({
+  const { data, isLoading, isError, refetch } = useQuery<SharedMediaResponse>({
     queryKey: ['support', 'media', threadUserId],
     queryFn: async () => {
       const { data: res } = await API.get(`/support/threads/${encodeURIComponent(threadUserId!)}/media`);
@@ -71,7 +83,7 @@ export function SupportSharedMediaDialog({
   const images = (data?.media || []).filter((m) => m.kind === 'image');
   const audios = (data?.media || []).filter((m) => m.kind === 'audio');
   const files = data?.files || [];
-  const links = data?.links || [];
+  const links = (data?.links || []).filter((item) => isSafeHttpUrl(item.url));
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
@@ -85,20 +97,28 @@ export function SupportSharedMediaDialog({
           <div className="flex h-48 items-center justify-center">
             <Loader2 className="h-6 w-6 animate-spin text-primary" />
           </div>
+        ) : isError ? (
+          <div className="flex h-48 flex-col items-center justify-center gap-3 text-center">
+            <AlertTriangle className="h-6 w-6 text-destructive" />
+            <p className="text-xs text-muted-foreground">Could not load shared media for this conversation.</p>
+            <Button type="button" size="sm" variant="outline" onClick={() => void refetch()} className="gap-1.5">
+              <RefreshCw className="h-3.5 w-3.5" /> Retry
+            </Button>
+          </div>
         ) : (
           <Tabs defaultValue="media" className="flex-1 min-h-0 flex flex-col space-y-3">
             <TabsList className="grid grid-cols-3 bg-muted/60 p-1 rounded-xl">
-              <TabsTrigger value="media" className="text-xs gap-1.5">
-                <ImageIcon className="h-3.5 w-3.5" />
-                <span>Media ({images.length + audios.length})</span>
+              <TabsTrigger value="media" className="text-[11px] sm:text-xs gap-1 sm:gap-1.5 px-1.5">
+                <ImageIcon className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">Media ({images.length + audios.length})</span>
               </TabsTrigger>
-              <TabsTrigger value="files" className="text-xs gap-1.5">
-                <FileText className="h-3.5 w-3.5" />
-                <span>Files ({files.length})</span>
+              <TabsTrigger value="files" className="text-[11px] sm:text-xs gap-1 sm:gap-1.5 px-1.5">
+                <FileText className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">Files ({files.length})</span>
               </TabsTrigger>
-              <TabsTrigger value="links" className="text-xs gap-1.5">
-                <Link2 className="h-3.5 w-3.5" />
-                <span>Links ({links.length})</span>
+              <TabsTrigger value="links" className="text-[11px] sm:text-xs gap-1 sm:gap-1.5 px-1.5">
+                <Link2 className="h-3.5 w-3.5 shrink-0" />
+                <span className="truncate">Links ({links.length})</span>
               </TabsTrigger>
             </TabsList>
 
@@ -111,31 +131,37 @@ export function SupportSharedMediaDialog({
                 <>
                   {images.length > 0 && (
                     <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                      {images.map((img) => (
-                        <a
-                          key={img.id}
-                          href={img.signedUrl || '#'}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="group relative aspect-square overflow-hidden rounded-xl border border-border bg-muted/40"
-                        >
-                          {img.signedUrl ? (
+                      {images.map((img) =>
+                        img.signedUrl ? (
+                          <a
+                            key={img.id}
+                            href={img.signedUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="group relative aspect-square overflow-hidden rounded-xl border border-border bg-muted/40"
+                          >
                             <img
                               src={img.signedUrl}
                               alt={img.fileName}
                               loading="lazy"
                               className="h-full w-full object-cover transition-transform duration-200 group-hover:scale-105"
                             />
-                          ) : (
-                            <div className="flex h-full items-center justify-center text-xs text-muted-foreground">
-                              Unavailable
+                            <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 to-transparent px-2 py-1.5 text-[10px] text-white truncate">
+                              {img.fileName}
                             </div>
-                          )}
-                          <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 to-transparent px-2 py-1.5 text-[10px] text-white truncate">
-                            {img.fileName}
+                          </a>
+                        ) : (
+                          <div
+                            key={img.id}
+                            className="relative aspect-square overflow-hidden rounded-xl border border-border bg-muted/40 flex flex-col items-center justify-center p-2 text-center"
+                          >
+                            <span className="text-xs text-muted-foreground">Unavailable</span>
+                            <div className="absolute inset-x-0 bottom-0 bg-black/55 px-2 py-1 text-[10px] text-white truncate">
+                              {img.fileName}
+                            </div>
                           </div>
-                        </a>
-                      ))}
+                        )
+                      )}
                     </div>
                   )}
 
@@ -170,28 +196,47 @@ export function SupportSharedMediaDialog({
                   No PDF files shared in this conversation yet.
                 </div>
               ) : (
-                files.map((file) => (
-                  <a
-                    key={file.id}
-                    href={file.signedUrl || '#'}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="flex items-center justify-between gap-3 rounded-xl border border-border bg-background p-3 hover:bg-accent/60 transition-colors"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
-                        <FileText className="h-4 w-4" />
+                files.map((file) =>
+                  file.signedUrl ? (
+                    <a
+                      key={file.id}
+                      href={file.signedUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="flex items-center justify-between gap-3 rounded-xl border border-border bg-background p-3 hover:bg-accent/60 transition-colors"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                          <FileText className="h-4 w-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-semibold text-foreground">{file.fileName}</div>
+                          <div className="text-[11px] text-muted-foreground">
+                            {formatBytes(file.sizeBytes)} · {new Date(file.createdAt).toLocaleDateString()}
+                          </div>
+                        </div>
                       </div>
-                      <div className="min-w-0">
-                        <div className="truncate text-xs font-semibold text-foreground">{file.fileName}</div>
-                        <div className="text-[11px] text-muted-foreground">
-                          {formatBytes(file.sizeBytes)} · {new Date(file.createdAt).toLocaleDateString()}
+                      <ExternalLink className="h-4 w-4 shrink-0 text-muted-foreground" />
+                    </a>
+                  ) : (
+                    <div
+                      key={file.id}
+                      className="flex items-center justify-between gap-3 rounded-xl border border-border bg-muted/30 p-3 opacity-75"
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg bg-muted text-muted-foreground">
+                          <FileText className="h-4 w-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="truncate text-xs font-semibold text-foreground">{file.fileName}</div>
+                          <div className="text-[11px] text-muted-foreground">
+                            {formatBytes(file.sizeBytes)} · Unavailable
+                          </div>
                         </div>
                       </div>
                     </div>
-                    <ExternalLink className="h-4 w-4 shrink-0 text-muted-foreground" />
-                  </a>
-                ))
+                  )
+                )
               )}
             </TabsContent>
 

@@ -168,9 +168,13 @@ function DeleteQuoteDrawerInner({ quote, onDelete, onClose }: { quote: Quote, on
                     <FamilyDrawerSecondaryButton
                         onClick={async () => {
                             setView("processing");
-                            await onDelete(quote);
-                            setConfirmationText("");
-                            setView("complete");
+                            try {
+                                await onDelete(quote);
+                                setConfirmationText("");
+                                setView("complete");
+                            } catch {
+                                setView("warning");
+                            }
                         }}
                         className="flex h-12 w-full items-center justify-center gap-2 rounded-full text-center text-base font-semibold transition-all focus:scale-95 active:scale-95 bg-destructive text-white hover:bg-destructive/90 border border-destructive/50"
                     >

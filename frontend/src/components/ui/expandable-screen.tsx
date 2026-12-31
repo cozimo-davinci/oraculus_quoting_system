@@ -1,6 +1,7 @@
 import {
   createContext,
   useContext,
+  useEffect,
   useState,
   type ReactNode,
 } from "react"
@@ -122,8 +123,16 @@ export function ExpandableScreenTrigger({
             transition={{ delay: 0.2 }}
             exit={{ opacity: 0, scale: 0.8 }}
             layout={false}
+            role="button"
+            tabIndex={0}
             onClick={expand}
-            className="relative cursor-pointer w-full h-full block"
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault()
+                expand()
+              }
+            }}
+            className="relative cursor-pointer w-full h-full block rounded-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
           >
             {children}
           </motion.div>
@@ -152,10 +161,26 @@ export function ExpandableScreenContent({
   const { isExpanded, collapse, layoutId, contentRadius, animationDuration } =
     useExpandableScreen()
 
+  useEffect(() => {
+    if (!isExpanded) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault()
+        collapse()
+      }
+    }
+    window.addEventListener("keydown", onKeyDown)
+    return () => window.removeEventListener("keydown", onKeyDown)
+  }, [isExpanded, collapse])
+
   return (
     <AnimatePresence initial={false}>
       {isExpanded && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/55 backdrop-blur-[2px] touch-none">
+        <div
+          role="dialog"
+          aria-modal="true"
+          className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-black/55 backdrop-blur-[2px] touch-none"
+        >
           {/* Morphing background with shared layoutId when a trigger is mounted */}
           <motion.div
             layoutId={useSharedLayout ? layoutId : undefined}

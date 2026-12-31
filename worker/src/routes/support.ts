@@ -7,12 +7,18 @@ import {
   SupportMessageSchema,
   SupportThreadStatusSchema,
   SupportTranslateSchema,
+  getSupportedLanguageByCode,
   normalizeUserRole,
   type UserRole,
 } from '@sliding-doors/shared';
 import type { Env, AppVariables } from '../env';
 import { logJson } from '../env';
-import { requireAuth, createUserSupabase, createAdminSupabase } from '../auth/session';
+import {
+  requireAuth,
+  createUserSupabase,
+  createAdminSupabase,
+  fetchUserProfile,
+} from '../auth/session';
 
 export const supportRoutes = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
@@ -21,13 +27,16 @@ supportRoutes.use('*', requireAuth);
 const SUPPORT_BUCKET = 'support-attachments';
 const DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB safe default on Supabase Free tier; configurable up to 25 MB
 const MAX_HARD_UPLOAD_BYTES = 25 * 1024 * 1024;
-const MAX_ASR_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MB hard cap for Worker Whisper Base64 transcription
+const MAX_ASR_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MB hard cap for Worker Whisper transcription
+const MAX_PENDING_UPLOADS_PER_USER = 10;
+const MAX_DAILY_UPLOAD_BYTES_PER_USER = 50 * 1024 * 1024; // 50 MB / 24h anti-flooding cap
 const SIGNED_URL_TTL_SEC = 3600;
-const USER_EMAIL_CACHE_TTL_MS = 5 * 60_000;
-const userEmailCache = new Map<string, { email: string; fetchedAt: number }>();
 
 const UUID_RE = /^[0-9a-f-]{36}$/i;
 const URL_RE = /\bhttps?:\/\/[^\s<>"{}|\\^`[\]]+/gi;
+
+// Single-flight deduplication map to prevent concurrent ASR OOM amplification on the same audio attachment
+const inFlightAsr = new Map<string, Promise<{ transcriptText: string; detectedLang: string | null }>>();
 
 const MIME_TO_KIND: Record<string, { kind: 'image' | 'pdf' | 'audio'; ext: string }> = {
   'application/pdf': { kind: 'pdf', ext: 'pdf' },
@@ -92,6 +101,7 @@ export function extractSafeLinks(text: string): string[] {
       const parsed = new URL(cleaned);
       if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
       const href = parsed.toString();
+      if (href.length > 2048) continue;
       if (!seen.has(href)) {
         seen.add(href);
         out.push(href);
@@ -102,6 +112,45 @@ export function extractSafeLinks(text: string): string[] {
     }
   }
   return out;
+}
+
+const B64_CHARS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+
+function arrayBufferToBase64(buf: ArrayBuffer): string {
+  const bytes = new Uint8Array(buf);
+  const parts: string[] = [];
+  const step = 49_152; // 48 KiB (multiple of 3)
+  for (let offset = 0; offset < bytes.length; offset += step) {
+    const end = Math.min(bytes.length, offset + step);
+    let chunk = '';
+    let i = offset;
+    for (; i + 2 < end; i += 3) {
+      const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+      chunk +=
+        B64_CHARS[(n >>> 18) & 63] +
+        B64_CHARS[(n >>> 12) & 63] +
+        B64_CHARS[(n >>> 6) & 63] +
+        B64_CHARS[n & 63];
+    }
+    if (i < end) {
+      const b0 = bytes[i];
+      const b1 = i + 1 < end ? bytes[i + 1] : 0;
+      const n = (b0 << 16) | (b1 << 8);
+      chunk += B64_CHARS[(n >>> 18) & 63] + B64_CHARS[(n >>> 12) & 63];
+      chunk += i + 1 < end ? B64_CHARS[(n >>> 6) & 63] + '=' : '==';
+    }
+    parts.push(chunk);
+  }
+  return parts.join('');
+}
+
+function isSafeHttpUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
 }
 
 function extractFirstName(fullName: string | null, email?: string | null, role?: UserRole): string {
@@ -118,16 +167,22 @@ function extractFirstName(fullName: string | null, email?: string | null, role?:
   return role === 'sysadmin' ? 'SysAdmin' : role === 'admin' ? 'Admin' : 'User';
 }
 
-function arrayBufferToBase64(buffer: ArrayBuffer): string {
-  const bytes = new Uint8Array(buffer);
-  const chunkSize = 0x8000;
-  const chunks: string[] = [];
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    chunks.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+/**
+ * Verifies live sysadmin role (bypassing the 45-second profile cache) before running any service-role action.
+ */
+async function verifyLiveSysAdmin(env: Env, actor: { userId: string; role: UserRole }): Promise<boolean> {
+  if (actor.role !== 'sysadmin') return false;
+  try {
+    const fresh = await fetchUserProfile(env, actor.userId, { bypassCache: true });
+    return fresh.role === 'sysadmin';
+  } catch {
+    return false;
   }
-  return btoa(chunks.join(''));
 }
 
+/**
+ * Single-subrequest directory resolution via SECURITY DEFINER SQL RPC (eliminates N+1 getUserById calls).
+ */
 async function resolveUserDirectory(
   env: Env,
   userIds: string[]
@@ -137,48 +192,23 @@ async function resolveUserDirectory(
   if (uniqueIds.length === 0) return out;
 
   const adminDb = createAdminSupabase(env);
-  const { data: profiles } = await adminDb
-    .from('profiles')
-    .select('id, full_name, role')
-    .in('id', uniqueIds);
-
-  const profileMap = new Map<string, { fullName: string | null; role: UserRole }>();
-  for (const p of profiles || []) {
-    profileMap.set(String(p.id), {
-      fullName: typeof p.full_name === 'string' && p.full_name.trim() ? p.full_name.trim() : null,
-      role: normalizeUserRole(p.role),
-    });
+  const { data, error } = await adminDb.rpc('get_support_user_directory', {
+    p_user_ids: uniqueIds,
+  });
+  if (error) {
+    throw error;
   }
 
-  const now = Date.now();
-  const missingEmailIds: string[] = [];
-  for (const uid of uniqueIds) {
-    const cached = userEmailCache.get(uid);
-    if (!cached || now - cached.fetchedAt >= USER_EMAIL_CACHE_TTL_MS) {
-      missingEmailIds.push(uid);
-    }
-  }
-
-  if (missingEmailIds.length > 0) {
-    const results = await Promise.all(
-      missingEmailIds.map((uid) => adminDb.auth.admin.getUserById(uid).catch(() => ({ data: null, error: null })))
-    );
-    results.forEach((res, idx) => {
-      const uid = missingEmailIds[idx];
-      const email = res?.data?.user?.email;
-      if (email) {
-        userEmailCache.set(uid, { email, fetchedAt: now });
-      }
-    });
-  }
-
-  for (const uid of uniqueIds) {
-    const prof = profileMap.get(uid);
-    const email = userEmailCache.get(uid)?.email || `${uid.slice(0, 8)}...`;
-    out.set(uid, {
-      fullName: prof?.fullName ?? null,
-      email,
-      role: prof?.role ?? 'user',
+  for (const row of (data || []) as Array<{
+    user_id: string;
+    email: string;
+    full_name: string | null;
+    role: string;
+  }>) {
+    out.set(String(row.user_id), {
+      email: row.email || `${String(row.user_id).slice(0, 8)}...`,
+      fullName: typeof row.full_name === 'string' && row.full_name.trim() ? row.full_name.trim() : null,
+      role: normalizeUserRole(row.role),
     });
   }
   return out;
@@ -190,19 +220,42 @@ async function batchSignAttachmentRows(
 ): Promise<SupportAttachmentDTO[]> {
   if (rows.length === 0) return [];
   const adminDb = createAdminSupabase(env);
-  const paths = rows.map((r) => String(r.storage_path || '')).filter(Boolean);
   const urlByPath = new Map<string, string>();
 
-  if (paths.length > 0) {
-    const { data: signedList } = await adminDb.storage
-      .from(SUPPORT_BUCKET)
-      .createSignedUrls(paths, SIGNED_URL_TTL_SEC);
-    for (const item of signedList || []) {
-      if (item.path && item.signedUrl) {
-        urlByPath.set(item.path, item.signedUrl);
-      }
+  const inlinePaths: string[] = [];
+  const pdfRows: Array<{ path: string; fileName: string }> = [];
+
+  for (const r of rows) {
+    const path = String(r.storage_path || '');
+    if (!path) continue;
+    if (r.kind === 'pdf') {
+      pdfRows.push({
+        path,
+        fileName: String(r.file_name || 'document.pdf').replace(/["/\\]/g, '_').slice(0, 120),
+      });
+    } else {
+      inlinePaths.push(path);
     }
   }
+
+  await Promise.all([
+    inlinePaths.length > 0
+      ? adminDb.storage
+          .from(SUPPORT_BUCKET)
+          .createSignedUrls(inlinePaths, SIGNED_URL_TTL_SEC)
+          .then(({ data }) => {
+            for (const item of data || []) {
+              if (item.path && item.signedUrl) urlByPath.set(item.path, item.signedUrl);
+            }
+          })
+      : Promise.resolve(),
+    ...pdfRows.map(async (pdf) => {
+      const { data } = await adminDb.storage
+        .from(SUPPORT_BUCKET)
+        .createSignedUrl(pdf.path, SIGNED_URL_TTL_SEC, { download: pdf.fileName });
+      if (data?.signedUrl) urlByPath.set(pdf.path, data.signedUrl);
+    }),
+  ]);
 
   return rows.map((r) => {
     const path = String(r.storage_path || '');
@@ -276,17 +329,25 @@ supportRoutes.get('/messages', async (c) => {
   const actor = c.get('actor')!;
   const requestedThreadId = c.req.query('threadUserId');
   const statusFilter = c.req.query('status') || 'all';
-  const threadSearch = (c.req.query('threadSearch') || '').trim().toLowerCase();
+  const threadSearch = (c.req.query('threadSearch') || '').trim().slice(0, 200).toLowerCase();
   const beforeCursor = c.req.query('before') || null;
-  const limit = Math.min(100, Math.max(10, Number(c.req.query('limit') || 60)));
+  const rawLimit = Number(c.req.query('limit') ?? 60);
+  const limit = Number.isFinite(rawLimit) ? Math.min(100, Math.max(10, Math.trunc(rawLimit))) : 60;
+
+  if (beforeCursor && !Number.isFinite(Date.parse(beforeCursor))) {
+    return c.json({ error: 'Invalid before cursor timestamp.' }, 400);
+  }
 
   try {
     const db = createUserSupabase(c.env, actor.accessToken);
+    const adminDb = createAdminSupabase(c.env);
+    const isVerifiedSysAdmin = actor.role === 'sysadmin' ? await verifyLiveSysAdmin(c.env, actor) : false;
+
     let threads: SupportThreadSummary[] | undefined;
-    let activeThreadId: string | null = actor.role === 'sysadmin' ? null : actor.userId;
+    let activeThreadId: string | null = isVerifiedSysAdmin ? null : actor.userId;
     let activeThreadStatus: 'open' | 'resolved' = 'open';
 
-    if (actor.role === 'sysadmin') {
+    if (isVerifiedSysAdmin) {
       let threadQuery = db
         .from('support_threads')
         .select(
@@ -305,27 +366,33 @@ supportRoutes.get('/messages', async (c) => {
       const tRows = (threadRows || []) as Array<Record<string, unknown>>;
       const threadIds = tRows.map((t) => String(t.thread_user_id));
 
-      // Compute unread counts per thread cleanly using partial unread index
-      const unreadMap = new Map<string, number>();
-      if (threadIds.length > 0) {
-        const { data: unreadRows } = await db
-          .from('support_messages')
-          .select('thread_user_id')
-          .in('thread_user_id', threadIds)
-          .is('read_at', null)
-          .is('deleted_at', null)
-          .neq('sender_id', actor.userId);
-        for (const u of unreadRows || []) {
-          const tid = String(u.thread_user_id);
-          unreadMap.set(tid, (unreadMap.get(tid) ?? 0) + 1);
-        }
-      }
+      const [countsRes, directory] = await Promise.all([
+        threadIds.length > 0
+          ? adminDb.rpc('get_support_thread_counts', {
+              p_thread_user_ids: threadIds,
+              p_actor_id: actor.userId,
+            })
+          : Promise.resolve({ data: [], error: null }),
+        resolveUserDirectory(c.env, threadIds),
+      ]);
 
-      const directory = await resolveUserDirectory(c.env, threadIds);
+      if (countsRes.error) throw countsRes.error;
+      const countsByThread = new Map<string, { unreadCount: number; messageCount: number }>();
+      for (const row of (countsRes.data || []) as Array<{
+        thread_user_id: string;
+        unread_count: number;
+        message_count: number;
+      }>) {
+        countsByThread.set(String(row.thread_user_id), {
+          unreadCount: Number(row.unread_count || 0),
+          messageCount: Number(row.message_count || 0),
+        });
+      }
 
       let mappedThreads: SupportThreadSummary[] = tRows.map((t) => {
         const tid = String(t.thread_user_id);
         const dir = directory.get(tid);
+        const counts = countsByThread.get(tid);
         return {
           threadUserId: tid,
           email: dir?.email || `${tid.slice(0, 8)}...`,
@@ -336,8 +403,8 @@ supportRoutes.get('/messages', async (c) => {
           lastMessage: String(t.last_message_preview || ''),
           lastMessageAt: String(t.last_message_at),
           lastSenderRole: normalizeUserRole(t.last_sender_role),
-          unreadCount: unreadMap.get(tid) ?? 0,
-          messageCount: 0,
+          unreadCount: counts?.unreadCount ?? 0,
+          messageCount: counts?.messageCount ?? 0,
         };
       });
 
@@ -389,6 +456,7 @@ supportRoutes.get('/messages', async (c) => {
         )
         .eq('thread_user_id', activeThreadId)
         .order('created_at', { ascending: false })
+        .order('id', { ascending: false })
         .limit(limit + 1);
 
       if (beforeCursor) {
@@ -504,8 +572,8 @@ supportRoutes.get('/messages', async (c) => {
         created_at: String(m.created_at),
         edited_at: m.edited_at ? String(m.edited_at) : null,
         deleted_at: m.deleted_at ? String(m.deleted_at) : null,
-        reply_to_id: replyToId,
-        reply_to: replyToId ? replyMap.get(replyToId) ?? null : null,
+        reply_to_id: deleted ? null : replyToId,
+        reply_to: deleted ? null : replyToId ? replyMap.get(replyToId) ?? null : null,
         extracted_links: deleted ? [] : Array.isArray(m.extracted_links) ? m.extracted_links : [],
         has_media: deleted ? false : Boolean(m.has_media),
         attachments: deleted ? [] : attachmentsByMessage.get(mid) || [],
@@ -536,7 +604,7 @@ supportRoutes.get('/messages', async (c) => {
   }
 });
 
-// POST /api/support/attachments/sign — issues short-lived direct-to-Storage signed upload URL (0 bytes through Worker)
+// POST /api/support/attachments/sign — short-lived direct-to-Storage signed upload URL with per-user quotas
 supportRoutes.post('/attachments/sign', async (c) => {
   const actor = c.get('actor')!;
   const requestId = c.get('requestId');
@@ -558,15 +626,53 @@ supportRoutes.post('/attachments/sign', async (c) => {
       return c.json({ error: 'Unsupported file type.' }, 400);
     }
 
-    if (actor.role === 'sysadmin' && !parsed.threadUserId) {
+    let threadUserId = actor.userId;
+    if (parsed.threadUserId && parsed.threadUserId !== actor.userId) {
+      const isSysAdmin = await verifyLiveSysAdmin(c.env, actor);
+      if (!isSysAdmin) {
+        return c.json({ error: 'Forbidden' }, 403);
+      }
+      threadUserId = parsed.threadUserId;
+    } else if (actor.role === 'sysadmin' && !parsed.threadUserId) {
       return c.json({ error: 'SysAdmin must specify threadUserId when uploading an attachment.' }, 400);
     }
 
-    const threadUserId = resolveSupportThreadUserId(actor, parsed.threadUserId);
+    const adminDb = createAdminSupabase(c.env);
+
+    // Enforce anti-flooding quotas: max 10 pending uploads + max 50 MB / 24h per user
+    const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+    const [pendingRes, dailyRes] = await Promise.all([
+      adminDb
+        .from('support_attachments')
+        .select('id', { count: 'exact', head: true })
+        .eq('uploader_id', actor.userId)
+        .eq('status', 'pending'),
+      adminDb
+        .from('support_attachments')
+        .select('size_bytes')
+        .eq('uploader_id', actor.userId)
+        .gte('created_at', since24h)
+        .limit(200),
+    ]);
+
+    if ((pendingRes.count ?? 0) >= MAX_PENDING_UPLOADS_PER_USER) {
+      return c.json(
+        { error: 'Too many pending attachments. Send or remove existing attachments first.' },
+        429
+      );
+    }
+
+    const dailyBytes = (dailyRes.data || []).reduce((sum, r) => sum + Number(r.size_bytes || 0), 0);
+    if (dailyBytes + parsed.sizeBytes > MAX_DAILY_UPLOAD_BYTES_PER_USER) {
+      return c.json(
+        { error: 'Daily attachment upload quota (50 MB / 24 hours) exceeded. Please try again later.' },
+        429
+      );
+    }
+
     const attachmentId = crypto.randomUUID();
     const storagePath = `${threadUserId}/${attachmentId}.${mimeInfo.ext}`;
 
-    const adminDb = createAdminSupabase(c.env);
     const { error: insertErr } = await adminDb.from('support_attachments').insert({
       id: attachmentId,
       thread_user_id: threadUserId,
@@ -579,7 +685,12 @@ supportRoutes.post('/attachments/sign', async (c) => {
       duration_sec: parsed.durationSec ?? null,
       status: 'pending',
     });
-    if (insertErr) throw insertErr;
+    if (insertErr) {
+      if ((insertErr as { code?: string }).code === '23503') {
+        return c.json({ error: 'Target user thread not found.' }, 404);
+      }
+      throw insertErr;
+    }
 
     const { data: signedData, error: signErr } = await adminDb.storage
       .from(SUPPORT_BUCKET)
@@ -622,6 +733,42 @@ supportRoutes.post('/attachments/sign', async (c) => {
   }
 });
 
+// DELETE /api/support/attachments/:id — immediately removes a cancelled pending attachment blob & row
+supportRoutes.delete('/attachments/:id', async (c) => {
+  const actor = c.get('actor')!;
+  const attachmentId = c.req.param('id');
+  if (!UUID_RE.test(attachmentId)) {
+    return c.json({ error: 'Invalid attachment ID' }, 400);
+  }
+  try {
+    const adminDb = createAdminSupabase(c.env);
+    const { data: row, error: fetchErr } = await adminDb
+      .from('support_attachments')
+      .select('id, storage_path, uploader_id, status')
+      .eq('id', attachmentId)
+      .maybeSingle();
+
+    if (fetchErr) throw fetchErr;
+    if (!row || row.uploader_id !== actor.userId || row.status !== 'pending') {
+      return c.json({ error: 'Pending attachment not found.' }, 404);
+    }
+
+    await adminDb.storage.from(SUPPORT_BUCKET).remove([String(row.storage_path)]).catch(() => null);
+    await adminDb.from('support_attachments').delete().eq('id', attachmentId).eq('status', 'pending');
+
+    return c.json({ success: true });
+  } catch (err) {
+    logJson('error', {
+      requestId: c.get('requestId'),
+      event: 'support_attachment_cancel_error',
+      actorUserId: actor.userId,
+      attachmentId,
+      message: (err as Error).message,
+    });
+    return c.json({ error: 'Failed to remove attachment' }, 500);
+  }
+});
+
 // POST /api/support/messages — sends message with optional reply_to_id and verified direct-uploaded attachments
 supportRoutes.post('/messages', async (c) => {
   const actor = c.get('actor')!;
@@ -629,15 +776,21 @@ supportRoutes.post('/messages', async (c) => {
   try {
     const parsed = SupportMessageSchema.parse(await c.req.json());
 
-    if (actor.role === 'sysadmin' && !parsed.threadUserId) {
+    let threadUserId = actor.userId;
+    if (parsed.threadUserId && parsed.threadUserId !== actor.userId) {
+      const isSysAdmin = await verifyLiveSysAdmin(c.env, actor);
+      if (!isSysAdmin) {
+        return c.json({ error: 'Forbidden' }, 403);
+      }
+      threadUserId = parsed.threadUserId;
+    } else if (actor.role === 'sysadmin' && !parsed.threadUserId) {
       return c.json({ error: 'SysAdmin must specify threadUserId when replying to a user request' }, 400);
     }
 
-    const threadUserId = resolveSupportThreadUserId(actor, parsed.threadUserId);
     const db = createUserSupabase(c.env, actor.accessToken);
     const adminDb = createAdminSupabase(c.env);
 
-    const attachmentIds = parsed.attachmentIds || [];
+    const attachmentIds = Array.from(new Set(parsed.attachmentIds || []));
     const verifiedAttachments: Array<Record<string, unknown>> = [];
     const maxBytes = getMaxSupportUploadBytes(c.env);
 
@@ -655,30 +808,51 @@ supportRoutes.post('/messages', async (c) => {
         return c.json({ error: 'One or more attachments are invalid or expired.' }, 400);
       }
 
-      // Verify each object actually exists in Storage with authoritative size <= limit
-      const folderListing = await adminDb.storage.from(SUPPORT_BUCKET).list(threadUserId, { limit: 200 });
-      const fileMetaByName = new Map<string, { size: number; mimetype?: string }>();
-      for (const obj of folderListing.data || []) {
-        const meta = obj.metadata as { size?: number; mimetype?: string } | null;
-        fileMetaByName.set(obj.name, {
-          size: Number(meta?.size || 0),
-          mimetype: meta?.mimetype,
+      // Exact indexed storage.objects lookup (independent of folder size — fixes 200-file .list() limit)
+      const paths = pendingRows.map((r) => String(r.storage_path));
+      const { data: storageObjs, error: storageErr } = await adminDb.rpc('get_support_storage_objects', {
+        p_paths: paths,
+      });
+      if (storageErr) {
+        logJson('error', {
+          requestId,
+          event: 'support_storage_verify_error',
+          actorUserId: actor.userId,
+          message: storageErr.message,
+        });
+        return c.json({ error: 'Unable to verify uploaded attachments. Please retry.' }, 503);
+      }
+
+      const objByPath = new Map<string, { sizeBytes: number; mimeType: string }>();
+      for (const obj of (storageObjs || []) as Array<{
+        name: string;
+        size_bytes: number;
+        mime_type: string;
+      }>) {
+        objByPath.set(String(obj.name), {
+          sizeBytes: Number(obj.size_bytes || 0),
+          mimeType: String(obj.mime_type || '').split(';')[0].trim().toLowerCase(),
         });
       }
 
       for (const row of pendingRows) {
         const sp = String(row.storage_path || '');
-        const baseName = sp.split('/').pop() || '';
-        const objMeta = fileMetaByName.get(baseName);
-        if (!objMeta || objMeta.size <= 0) {
+        const expectedMime = String(row.mime_type || '').toLowerCase();
+        const objMeta = objByPath.get(sp);
+        if (!objMeta || objMeta.sizeBytes <= 0) {
           return c.json({ error: `Attachment "${row.file_name}" has not finished uploading.` }, 400);
         }
-        if (objMeta.size > maxBytes) {
-          await adminDb.storage.from(SUPPORT_BUCKET).remove([sp]);
+        if (objMeta.sizeBytes > maxBytes) {
+          await adminDb.storage.from(SUPPORT_BUCKET).remove([sp]).catch(() => null);
           await adminDb.from('support_attachments').update({ status: 'deleted' }).eq('id', row.id);
           return c.json({ error: `Attachment "${row.file_name}" exceeds size limit.` }, 413);
         }
-        verifiedAttachments.push({ ...row, actualSize: objMeta.size });
+        if (objMeta.mimeType && objMeta.mimeType !== expectedMime) {
+          await adminDb.storage.from(SUPPORT_BUCKET).remove([sp]).catch(() => null);
+          await adminDb.from('support_attachments').update({ status: 'deleted' }).eq('id', row.id);
+          return c.json({ error: `Attachment "${row.file_name}" type does not match declared MIME type.` }, 400);
+        }
+        verifiedAttachments.push({ ...row, actualSize: objMeta.sizeBytes });
       }
     }
 
@@ -716,7 +890,7 @@ supportRoutes.post('/messages', async (c) => {
     if (insertErr) throw insertErr;
 
     if (verifiedAttachments.length > 0) {
-      await Promise.all(
+      const claimResults = await Promise.all(
         verifiedAttachments.map((att) =>
           adminDb
             .from('support_attachments')
@@ -726,8 +900,21 @@ supportRoutes.post('/messages', async (c) => {
               size_bytes: Number(att.actualSize || att.size_bytes),
             })
             .eq('id', att.id)
+            .eq('status', 'pending')
+            .eq('uploader_id', actor.userId)
+            .select('id')
         )
       );
+
+      const claimedCount = claimResults.reduce(
+        (sum, res) => sum + (res.error ? 0 : (res.data?.length ?? 0)),
+        0
+      );
+      if (claimedCount !== verifiedAttachments.length) {
+        // Roll back ghost message if a concurrent submit already claimed these attachments
+        await adminDb.from('support_messages').delete().eq('id', inserted.id);
+        return c.json({ error: 'Attachments were already submitted. Please retry.' }, 409);
+      }
     }
 
     logJson('info', {
@@ -780,6 +967,7 @@ supportRoutes.patch('/messages/:id', async (c) => {
         return c.json({ error: 'Only the original sender can edit this message.' }, 403);
       }
       if (code === 'P0002') return c.json({ error: 'Message not found.' }, 404);
+      if (code === '22023') return c.json({ error: error.message || 'Cannot edit this message.' }, 409);
       throw error;
     }
 
@@ -806,7 +994,7 @@ supportRoutes.patch('/messages/:id', async (c) => {
   }
 });
 
-// DELETE /api/support/messages/:id — sender or SysAdmin soft-delete via SECURITY DEFINER RPC
+// DELETE /api/support/messages/:id — sender or SysAdmin soft-delete via RPC + immediate Storage cleanup
 supportRoutes.delete('/messages/:id', async (c) => {
   const actor = c.get('actor')!;
   const requestId = c.get('requestId');
@@ -816,6 +1004,14 @@ supportRoutes.delete('/messages/:id', async (c) => {
   }
   try {
     const db = createUserSupabase(c.env, actor.accessToken);
+    const adminDb = createAdminSupabase(c.env);
+
+    // Gather attachment storage paths before soft-deleting so blobs are purged immediately
+    const { data: attRows } = await adminDb
+      .from('support_attachments')
+      .select('storage_path')
+      .eq('message_id', messageId);
+
     const { data, error } = await db.rpc('delete_support_message', {
       p_message_id: messageId,
     });
@@ -829,12 +1025,21 @@ supportRoutes.delete('/messages/:id', async (c) => {
       throw error;
     }
 
+    const storagePaths = (attRows || [])
+      .map((r) => String(r.storage_path || '').trim())
+      .filter(Boolean);
+    if (storagePaths.length > 0) {
+      await adminDb.storage.from(SUPPORT_BUCKET).remove(storagePaths).catch(() => null);
+      await adminDb.rpc('delete_support_attachment_records', { p_storage_paths: storagePaths });
+    }
+
     logJson('info', {
       requestId,
       event: 'support_message_deleted',
       actorUserId: actor.userId,
       actorRole: actor.role,
       messageId,
+      attachmentsPurged: storagePaths.length,
     });
     return c.json({ success: true, message: data });
   } catch (err) {
@@ -899,9 +1104,13 @@ supportRoutes.patch('/threads/:threadUserId/status', async (c) => {
 supportRoutes.get('/threads/:threadUserId/search', async (c) => {
   const actor = c.get('actor')!;
   const rawThreadId = c.req.param('threadUserId');
+  if (actor.role === 'sysadmin' && !UUID_RE.test(rawThreadId)) {
+    return c.json({ error: 'Invalid thread user ID' }, 400);
+  }
   const threadUserId = resolveSupportThreadUserId(actor, rawThreadId);
-  const q = (c.req.query('q') || '').trim();
+  const q = (c.req.query('q') || '').trim().slice(0, 200);
   if (!q) {
+    c.header('Cache-Control', 'no-store');
     return c.json({ matches: [] });
   }
   try {
@@ -933,6 +1142,7 @@ supportRoutes.get('/threads/:threadUserId/search', async (c) => {
       matches = (likeRows || []) as Array<Record<string, unknown>>;
     }
 
+    c.header('Cache-Control', 'no-store');
     return c.json({ matches });
   } catch (err) {
     logJson('error', {
@@ -946,10 +1156,13 @@ supportRoutes.get('/threads/:threadUserId/search', async (c) => {
   }
 });
 
-// GET /api/support/threads/:threadUserId/media — categorized Media, Files, and Links for thread header modal
+// GET /api/support/threads/:threadUserId/media — categorized Media, Files, and safe http(s) Links
 supportRoutes.get('/threads/:threadUserId/media', async (c) => {
   const actor = c.get('actor')!;
   const rawThreadId = c.req.param('threadUserId');
+  if (actor.role === 'sysadmin' && !UUID_RE.test(rawThreadId)) {
+    return c.json({ error: 'Invalid thread user ID' }, 400);
+  }
   const threadUserId = resolveSupportThreadUserId(actor, rawThreadId);
   try {
     const db = createUserSupabase(c.env, actor.accessToken);
@@ -968,7 +1181,7 @@ supportRoutes.get('/threads/:threadUserId/media', async (c) => {
         .select('id, body, extracted_links, created_at')
         .eq('thread_user_id', threadUserId)
         .is('deleted_at', null)
-        .gt('extracted_links', '{}')
+        .not('extracted_links', 'eq', '{}')
         .order('created_at', { ascending: false })
         .limit(100),
     ]);
@@ -988,6 +1201,7 @@ supportRoutes.get('/threads/:threadUserId/media', async (c) => {
     for (const row of (linkRes.data || []) as Array<Record<string, unknown>>) {
       const urls = Array.isArray(row.extracted_links) ? (row.extracted_links as string[]) : [];
       for (const url of urls) {
+        if (!isSafeHttpUrl(url)) continue;
         links.push({
           url,
           messageId: String(row.id),
@@ -1011,7 +1225,7 @@ supportRoutes.get('/threads/:threadUserId/media', async (c) => {
   }
 });
 
-// POST /api/support/messages/:id/translate — once-only Whisper ASR + cached 75+ lang Workers AI translation
+// POST /api/support/messages/:id/translate — once-only Whisper ASR (deduped) + allowlisted Workers AI translation
 supportRoutes.post('/messages/:id/translate', async (c) => {
   const actor = c.get('actor')!;
   const requestId = c.get('requestId');
@@ -1026,14 +1240,18 @@ supportRoutes.post('/messages/:id/translate', async (c) => {
   }
 
   try {
+    // Strictly validated against canonical 76-language allowlist; label derived server-side (zero prompt injection)
     const parsed = SupportTranslateSchema.parse(await c.req.json());
-    const targetLang = parsed.targetLang.trim();
-    const targetLabel = parsed.targetLangName?.trim() || targetLang;
+    const langMeta = getSupportedLanguageByCode(parsed.targetLang);
+    if (!langMeta) {
+      return c.json({ error: 'Unsupported target language.' }, 400);
+    }
+    const targetLang = langMeta.code;
+    const targetLabel = langMeta.name;
 
     const db = createUserSupabase(c.env, actor.accessToken);
     const adminDb = createAdminSupabase(c.env);
 
-    // RLS guarantees caller is allowed to view this message
     const { data: msg, error: msgErr } = await db
       .from('support_messages')
       .select('id, thread_user_id, body, deleted_at, edited_at, created_at, transcript_text')
@@ -1075,13 +1293,14 @@ supportRoutes.post('/messages/:id/translate', async (c) => {
       });
     }
 
-    // 2. Check if message has an audio attachment requiring once-only Whisper ASR
+    // 2. Check if message has an audio attachment requiring once-only Whisper ASR (deterministic order)
     const { data: audioRows } = await db
       .from('support_attachments')
       .select('id, storage_path, size_bytes, transcript_text, detected_lang')
       .eq('message_id', messageId)
       .eq('kind', 'audio')
       .eq('status', 'attached')
+      .order('created_at', { ascending: true })
       .limit(1);
 
     const audioAtt = audioRows?.[0] as
@@ -1101,59 +1320,96 @@ supportRoutes.post('/messages/:id/translate', async (c) => {
     const modality: 'text' | 'audio' = audioAtt ? 'audio' : 'text';
 
     if (audioAtt && !transcriptText) {
-      if (Number(audioAtt.size_bytes) > MAX_ASR_AUDIO_BYTES) {
+      // Check authoritative storage.objects size BEFORE downloading into Worker memory
+      const { data: storageMeta } = await adminDb.rpc('get_support_storage_objects', {
+        p_paths: [audioAtt.storage_path],
+      });
+      const authoritativeBytes = Number(
+        (storageMeta as Array<{ size_bytes?: number }> | null)?.[0]?.size_bytes ?? audioAtt.size_bytes
+      );
+
+      if (authoritativeBytes > MAX_ASR_AUDIO_BYTES) {
         logJson('warn', {
           requestId,
           event: 'support_audio_too_large_for_asr',
           actorUserId: actor.userId,
           messageId,
           attachmentId: audioAtt.id,
-          audioBytes: Number(audioAtt.size_bytes),
+          audioBytes: authoritativeBytes,
         });
         return c.json(
-          {
-            error: 'Audio exceeds the 5 MB limit for automatic transcription and translation.',
-          },
+          { error: 'Audio exceeds the 5 MB limit for automatic transcription and translation.' },
           422
         );
       }
 
-      const dlStart = Date.now();
-      const { data: blob, error: dlErr } = await adminDb.storage
-        .from(SUPPORT_BUCKET)
-        .download(audioAtt.storage_path);
-      storageDownloadMs = Date.now() - dlStart;
-      if (dlErr || !blob) {
-        throw dlErr || new Error('Failed to download audio attachment for transcription');
+      // Single-flight deduplication to prevent concurrent 5 MB ASR OOM amplification
+      let asrPromise = inFlightAsr.get(audioAtt.id);
+      if (!asrPromise) {
+        asrPromise = (async () => {
+          const dlStart = Date.now();
+          const { data: blob, error: dlErr } = await adminDb.storage
+            .from(SUPPORT_BUCKET)
+            .download(audioAtt.storage_path);
+          storageDownloadMs = Date.now() - dlStart;
+          if (dlErr || !blob) {
+            throw dlErr || new Error('Failed to download audio attachment for transcription');
+          }
+
+          const buf = await blob.arrayBuffer();
+          if (buf.byteLength > MAX_ASR_AUDIO_BYTES) {
+            throw new Error('AUDIO_TOO_LARGE');
+          }
+
+          const asrStart = Date.now();
+          const base64Audio = arrayBufferToBase64(buf);
+          const asrResult = await c.env.AI!.run('@cf/openai/whisper-large-v3-turbo', {
+            audio: base64Audio,
+          });
+          asrMs = Date.now() - asrStart;
+
+          const text = typeof asrResult?.text === 'string' ? asrResult.text.trim() : '';
+          const info = asrResult?.transcription_info as { language?: string } | undefined;
+          const lang = typeof info?.language === 'string' ? info.language : null;
+
+          if (text) {
+            const [attUpd, msgUpd] = await Promise.all([
+              adminDb
+                .from('support_attachments')
+                .update({ transcript_text: text, detected_lang: lang })
+                .eq('id', audioAtt.id),
+              adminDb
+                .from('support_messages')
+                .update({ transcript_text: text })
+                .eq('id', messageId),
+            ]);
+            if (attUpd.error || msgUpd.error) {
+              logJson('warn', {
+                requestId,
+                event: 'support_transcript_persist_warn',
+                messageId,
+                attError: attUpd.error?.message,
+                msgError: msgUpd.error?.message,
+              });
+            }
+          }
+
+          return { transcriptText: text, detectedLang: lang };
+        })().finally(() => {
+          inFlightAsr.delete(audioAtt.id);
+        });
+        inFlightAsr.set(audioAtt.id, asrPromise);
       }
 
-      const buf = await blob.arrayBuffer();
-      if (buf.byteLength > MAX_ASR_AUDIO_BYTES) {
-        return c.json({ error: 'Audio exceeds the 5 MB transcription cap.' }, 422);
-      }
-
-      const asrStart = Date.now();
-      const base64Audio = arrayBufferToBase64(buf);
-      const asrResult = await c.env.AI.run('@cf/openai/whisper-large-v3-turbo', {
-        audio: base64Audio,
-      });
-      asrMs = Date.now() - asrStart;
-
-      transcriptText = typeof asrResult?.text === 'string' ? asrResult.text.trim() : '';
-      const info = asrResult?.transcription_info as { language?: string } | undefined;
-      detectedLang = typeof info?.language === 'string' ? info.language : null;
-
-      if (transcriptText) {
-        await Promise.all([
-          adminDb
-            .from('support_attachments')
-            .update({ transcript_text: transcriptText, detected_lang: detectedLang })
-            .eq('id', audioAtt.id),
-          adminDb
-            .from('support_messages')
-            .update({ transcript_text: transcriptText })
-            .eq('id', messageId),
-        ]);
+      try {
+        const asrOut = await asrPromise;
+        transcriptText = asrOut.transcriptText || null;
+        detectedLang = asrOut.detectedLang;
+      } catch (asrErr) {
+        if ((asrErr as Error).message === 'AUDIO_TOO_LARGE') {
+          return c.json({ error: 'Audio exceeds the 5 MB transcription cap.' }, 422);
+        }
+        throw asrErr;
       }
     }
 
@@ -1163,7 +1419,7 @@ supportRoutes.post('/messages/:id/translate', async (c) => {
       return c.json({ error: 'This message has no translatable text or speech.' }, 400);
     }
 
-    // 3. Translate via fast non-reasoning Workers AI model (avoids <think> token overhead)
+    // 3. Translate via fast non-reasoning Workers AI model
     const translateModel = c.env.WORKERS_AI_FALLBACK_MODEL || '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
     const trStart = Date.now();
     const aiResp = await c.env.AI.run(translateModel, {
@@ -1192,7 +1448,7 @@ supportRoutes.post('/messages/:id/translate', async (c) => {
       throw new Error('Translation model returned an empty response');
     }
 
-    await adminDb.from('support_message_translations').upsert(
+    const { error: cacheUpsertErr } = await adminDb.from('support_message_translations').upsert(
       {
         message_id: messageId,
         target_lang: targetLang,
@@ -1204,6 +1460,15 @@ supportRoutes.post('/messages/:id/translate', async (c) => {
       },
       { onConflict: 'message_id,target_lang,source_version' }
     );
+    if (cacheUpsertErr) {
+      logJson('warn', {
+        requestId,
+        event: 'support_translation_cache_write_warn',
+        messageId,
+        targetLang,
+        message: cacheUpsertErr.message,
+      });
+    }
 
     logJson('info', {
       requestId,
@@ -1253,6 +1518,9 @@ supportRoutes.post('/messages/read', async (c) => {
   try {
     const rawBody = await c.req.json().catch(() => ({}));
     const parsed = SupportMarkReadSchema.parse(rawBody);
+    if (actor.role === 'sysadmin' && !parsed.threadUserId) {
+      return c.json({ error: 'SysAdmin must specify threadUserId' }, 400);
+    }
     const threadUserId = resolveSupportThreadUserId(actor, parsed.threadUserId);
 
     const db = createUserSupabase(c.env, actor.accessToken);

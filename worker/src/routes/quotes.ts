@@ -223,10 +223,14 @@ quoteRoutes.get('/', async (c) => {
   const actor = c.get('actor')!;
   const requestId = c.get('requestId');
   try {
-    const page = Number(c.req.query('page') || 1);
-    const limit = Number(c.req.query('limit') || 20);
-    const search = c.req.query('search') || '';
-    const statusParam = c.req.query('status') as 'draft' | 'saved' | 'all' | undefined;
+    const rawPage = Number(c.req.query('page') || 1);
+    const rawLimit = Number(c.req.query('limit') || 20);
+    const page = Number.isFinite(rawPage) ? Math.max(1, Math.trunc(rawPage)) : 1;
+    const limit = Number.isFinite(rawLimit) ? Math.min(50, Math.max(1, Math.trunc(rawLimit))) : 20;
+    const search = (c.req.query('search') || '').slice(0, 200);
+    const rawStatus = c.req.query('status');
+    const statusParam: 'draft' | 'saved' | 'all' =
+      rawStatus === 'draft' || rawStatus === 'saved' || rawStatus === 'all' ? rawStatus : 'saved';
     const series = c.req.query('series') || undefined;
     const date = c.req.query('date') || undefined;
     const userId = c.req.query('userId') || undefined;

@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { DropdownMenu } from 'radix-ui';
+import { DropdownMenu, Popover } from 'radix-ui';
 import {
   Check,
   CheckCheck,
@@ -85,8 +85,8 @@ interface SupportMessageBubbleProps {
   isTranslating?: boolean;
   onReply: (message: SupportMessageItem) => void;
   onEdit: (messageId: string, body: string) => Promise<void>;
-  onDelete: (messageId: string) => Promise<void>;
-  onTranslate: (messageId: string, targetLang: string, targetLangName: string) => Promise<void>;
+  onRequestDelete: (message: SupportMessageItem) => void;
+  onTranslate: (messageId: string, targetLang: string) => Promise<void>;
   onToggleTranslationVisibility: (messageId: string) => void;
   onJumpToMessage?: (messageId: string) => void;
 }
@@ -101,7 +101,7 @@ export function SupportMessageBubble({
   isTranslating = false,
   onReply,
   onEdit,
-  onDelete,
+  onRequestDelete,
   onTranslate,
   onToggleTranslationVisibility,
   onJumpToMessage,
@@ -143,23 +143,24 @@ export function SupportMessageBubble({
     try {
       await onEdit(message.id, trimmed);
       setIsEditing(false);
+    } catch {
+      // Toast already surfaced by Support.tsx; keep edit mode open so user can retry or cancel
     } finally {
       setIsSavingEdit(false);
     }
   };
 
   const triggerTranslate = (langCode: string) => {
-    const langObj = SUPPORTED_LANGUAGES.find((l) => l.code === langCode);
     setShowLangPicker(false);
     setLangFilter('');
-    void onTranslate(message.id, langCode, langObj?.name || langCode);
+    void onTranslate(message.id, langCode);
   };
 
   const filteredLangs = langFilter.trim()
     ? SUPPORTED_LANGUAGES.filter((l) =>
         `${l.name} ${l.nativeName} ${l.code}`.toLowerCase().includes(langFilter.trim().toLowerCase())
       )
-    : SUPPORTED_LANGUAGES.slice(0, 18);
+    : SUPPORTED_LANGUAGES;
 
   const bubbleContent = (
     <div
@@ -254,24 +255,30 @@ export function SupportMessageBubble({
                 <div className="space-y-2">
                   {message.attachments.map((att) => {
                     if (att.kind === 'image') {
+                      if (!att.signedUrl) {
+                        return (
+                          <div
+                            key={att.id}
+                            className="rounded-xl border border-black/10 dark:border-white/10 px-3 py-2 text-xs opacity-75"
+                          >
+                            Image unavailable ({att.fileName})
+                          </div>
+                        );
+                      }
                       return (
                         <a
                           key={att.id}
-                          href={att.signedUrl || '#'}
+                          href={att.signedUrl}
                           target="_blank"
                           rel="noopener noreferrer"
                           className="block overflow-hidden rounded-xl border border-black/10 dark:border-white/10"
                         >
-                          {att.signedUrl ? (
-                            <img
-                              src={att.signedUrl}
-                              alt={att.fileName}
-                              loading="lazy"
-                              className="max-h-64 w-auto max-w-full rounded-xl object-cover"
-                            />
-                          ) : (
-                            <div className="px-3 py-2 text-xs opacity-75">Image unavailable</div>
-                          )}
+                          <img
+                            src={att.signedUrl}
+                            alt={att.fileName}
+                            loading="lazy"
+                            className="max-h-64 w-auto max-w-full rounded-xl object-cover"
+                          />
                         </a>
                       );
                     }
@@ -287,10 +294,29 @@ export function SupportMessageBubble({
                         </div>
                       );
                     }
+                    if (!att.signedUrl) {
+                      return (
+                        <div
+                          key={att.id}
+                          className={cn(
+                            'flex items-center gap-2 rounded-xl border px-3 py-2 text-xs opacity-75',
+                            isMine
+                              ? 'border-white/20 bg-black/15 text-user-bubble-foreground'
+                              : 'border-border bg-muted/40 text-muted-foreground'
+                          )}
+                        >
+                          <FileText className="h-4 w-4 shrink-0" />
+                          <div className="min-w-0">
+                            <div className="truncate font-semibold">{att.fileName}</div>
+                            <div className="text-[10px] opacity-80">{formatBytes(att.sizeBytes)} · Unavailable</div>
+                          </div>
+                        </div>
+                      );
+                    }
                     return (
                       <a
                         key={att.id}
-                        href={att.signedUrl || '#'}
+                        href={att.signedUrl}
                         target="_blank"
                         rel="noopener noreferrer"
                         className={cn(
@@ -322,123 +348,146 @@ export function SupportMessageBubble({
           )}
         </div>
 
-        {/* Always-accessible hover / touch action trigger (complements right-click ContextMenu) */}
+        {/* Always-accessible hover / touch action trigger + anchored Radix Popover for 76-language picker */}
         {!isDeleted && !isEditing && (
-          <DropdownMenu.Root>
-            <DropdownMenu.Trigger asChild>
-              <button
-                type="button"
-                aria-label="Message actions"
-                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground opacity-70 sm:opacity-0 sm:group-hover/msg:opacity-100 focus:opacity-100 hover:bg-accent hover:text-foreground transition-all cursor-pointer"
-              >
-                {isTranslating ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
-                ) : (
-                  <MoreHorizontal className="h-4 w-4" />
-                )}
-              </button>
-            </DropdownMenu.Trigger>
-            <DropdownMenu.Portal>
-              <DropdownMenu.Content
-                align={isMine ? 'end' : 'start'}
-                sideOffset={4}
-                className="z-50 min-w-[175px] rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-xl animate-in fade-in-0 zoom-in-95"
-              >
-                <DropdownMenu.Item
-                  onSelect={() => onReply(message)}
-                  className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent"
-                >
-                  <Reply className="h-3.5 w-3.5 text-primary" /> Reply
-                </DropdownMenu.Item>
-                <DropdownMenu.Item
-                  onSelect={() => void handleCopy()}
-                  className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent"
-                >
-                  {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
-                  {copied ? 'Copied' : 'Copy'}
-                </DropdownMenu.Item>
-                {canTranslate && (
-                  <>
-                    <DropdownMenu.Item
-                      onSelect={() => triggerTranslate(preferredLang)}
-                      className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent"
-                    >
-                      <Languages className="h-3.5 w-3.5 text-primary" />
-                      Translate ({preferredLang.toUpperCase()})
-                    </DropdownMenu.Item>
-                    <DropdownMenu.Item
-                      onSelect={() => setShowLangPicker(true)}
-                      className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent"
-                    >
-                      <Languages className="h-3.5 w-3.5 text-muted-foreground" />
-                      Translate to other...
-                    </DropdownMenu.Item>
-                  </>
-                )}
-                {canEdit && (
-                  <DropdownMenu.Item
-                    onSelect={() => {
-                      setEditDraft(message.body);
-                      setIsEditing(true);
-                    }}
-                    className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent"
+          <Popover.Root
+            open={showLangPicker}
+            onOpenChange={(next) => {
+              setShowLangPicker(next);
+              if (!next) setLangFilter('');
+            }}
+          >
+            <Popover.Anchor asChild>
+              <DropdownMenu.Root>
+                <DropdownMenu.Trigger asChild>
+                  <button
+                    type="button"
+                    aria-label="Message actions"
+                    className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground opacity-70 sm:opacity-0 sm:group-hover/msg:opacity-100 focus:opacity-100 hover:bg-accent hover:text-foreground transition-all cursor-pointer"
                   >
-                    <Edit3 className="h-3.5 w-3.5" /> Edit
-                  </DropdownMenu.Item>
-                )}
-                {canDelete && (
-                  <>
-                    <DropdownMenu.Separator className="my-1 h-px bg-border" />
+                    {isTranslating ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-primary" />
+                    ) : (
+                      <MoreHorizontal className="h-4 w-4" />
+                    )}
+                  </button>
+                </DropdownMenu.Trigger>
+                <DropdownMenu.Portal>
+                  <DropdownMenu.Content
+                    align={isMine ? 'end' : 'start'}
+                    sideOffset={4}
+                    className="z-50 min-w-[175px] rounded-xl border border-border bg-popover p-1.5 text-popover-foreground shadow-xl animate-in fade-in-0 zoom-in-95"
+                  >
                     <DropdownMenu.Item
-                      onSelect={() => void onDelete(message.id)}
-                      className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-destructive cursor-pointer outline-none hover:bg-destructive/10 focus:bg-destructive/10"
+                      onSelect={() => onReply(message)}
+                      className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent"
                     >
-                      <Trash2 className="h-3.5 w-3.5" /> Delete
+                      <Reply className="h-3.5 w-3.5 text-primary" /> Reply
                     </DropdownMenu.Item>
-                  </>
-                )}
-              </DropdownMenu.Content>
-            </DropdownMenu.Portal>
-          </DropdownMenu.Root>
+                    <DropdownMenu.Item
+                      onSelect={() => void handleCopy()}
+                      className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent"
+                    >
+                      {copied ? <Check className="h-3.5 w-3.5 text-emerald-500" /> : <Copy className="h-3.5 w-3.5" />}
+                      {copied ? 'Copied' : 'Copy'}
+                    </DropdownMenu.Item>
+                    {canTranslate && (
+                      <>
+                        <DropdownMenu.Item
+                          onSelect={() => triggerTranslate(preferredLang)}
+                          className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent"
+                        >
+                          <Languages className="h-3.5 w-3.5 text-primary" />
+                          Translate ({preferredLang.toUpperCase()})
+                        </DropdownMenu.Item>
+                        <DropdownMenu.Item
+                          onSelect={() => setShowLangPicker(true)}
+                          className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent"
+                        >
+                          <Languages className="h-3.5 w-3.5 text-muted-foreground" />
+                          Translate to other...
+                        </DropdownMenu.Item>
+                      </>
+                    )}
+                    {canEdit && (
+                      <DropdownMenu.Item
+                        onSelect={() => {
+                          setEditDraft(message.body);
+                          setIsEditing(true);
+                        }}
+                        className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" /> Edit
+                      </DropdownMenu.Item>
+                    )}
+                    {canDelete && (
+                      <>
+                        <DropdownMenu.Separator className="my-1 h-px bg-border" />
+                        <DropdownMenu.Item
+                          onSelect={() => onRequestDelete(message)}
+                          className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium text-destructive cursor-pointer outline-none hover:bg-destructive/10 focus:bg-destructive/10"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" /> Delete
+                        </DropdownMenu.Item>
+                      </>
+                    )}
+                  </DropdownMenu.Content>
+                </DropdownMenu.Portal>
+              </DropdownMenu.Root>
+            </Popover.Anchor>
+
+            <Popover.Portal>
+              <Popover.Content
+                align={isMine ? 'end' : 'start'}
+                sideOffset={6}
+                className="z-50 w-64 rounded-xl border border-border bg-popover p-2.5 text-popover-foreground shadow-xl space-y-2 animate-in fade-in-0 zoom-in-95"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold text-foreground">
+                    Translate ({SUPPORTED_LANGUAGES.length} languages)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowLangPicker(false)}
+                    aria-label="Close language picker"
+                    className="text-muted-foreground hover:text-foreground cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <input
+                  type="text"
+                  value={langFilter}
+                  onChange={(e) => setLangFilter(e.target.value)}
+                  placeholder="Search 75+ languages..."
+                  aria-label="Filter translation languages"
+                  autoFocus
+                  className="w-full h-8 rounded-lg border border-input bg-background px-2.5 text-xs text-foreground outline-none focus:ring-2 focus:ring-primary/20"
+                />
+                <div className="max-h-48 overflow-y-auto space-y-0.5 custom-scrollbar">
+                  {filteredLangs.length === 0 ? (
+                    <div className="py-4 text-center text-xs text-muted-foreground">
+                      No matching languages
+                    </div>
+                  ) : (
+                    filteredLangs.map((l) => (
+                      <button
+                        key={l.code}
+                        type="button"
+                        onClick={() => triggerTranslate(l.code)}
+                        className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs hover:bg-accent cursor-pointer"
+                      >
+                        <span className="truncate">{l.name}</span>
+                        <span className="text-[10px] text-muted-foreground ml-2 shrink-0">{l.nativeName}</span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </Popover.Content>
+            </Popover.Portal>
+          </Popover.Root>
         )}
       </div>
-
-      {/* Inline quick language picker (75+ languages) */}
-      {showLangPicker && (
-        <div className="mt-1.5 w-64 rounded-xl border border-border bg-card p-2.5 shadow-md space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[11px] font-semibold text-foreground">Translate to language</span>
-            <button
-              type="button"
-              onClick={() => setShowLangPicker(false)}
-              className="text-muted-foreground hover:text-foreground cursor-pointer"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-          <input
-            type="text"
-            value={langFilter}
-            onChange={(e) => setLangFilter(e.target.value)}
-            placeholder="Search 75+ languages..."
-            autoFocus
-            className="w-full h-8 rounded-lg border border-input bg-background px-2.5 text-xs text-foreground outline-none focus:ring-2 focus:ring-primary/20"
-          />
-          <div className="max-h-40 overflow-y-auto space-y-0.5 custom-scrollbar">
-            {filteredLangs.map((l) => (
-              <button
-                key={l.code}
-                type="button"
-                onClick={() => triggerTranslate(l.code)}
-                className="flex w-full items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs hover:bg-accent cursor-pointer"
-              >
-                <span className="truncate">{l.name}</span>
-                <span className="text-[10px] text-muted-foreground ml-2 shrink-0">{l.nativeName}</span>
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
 
       {/* Non-destructive inline translation display */}
       {translation && translation.visible && !isDeleted && (
@@ -527,7 +576,7 @@ export function SupportMessageBubble({
         {canDelete && (
           <>
             <ContextMenuSeparator />
-            <ContextMenuItem variant="destructive" onSelect={() => void onDelete(message.id)}>
+            <ContextMenuItem variant="destructive" onSelect={() => onRequestDelete(message)}>
               <Trash2 className="h-3.5 w-3.5" /> Delete
             </ContextMenuItem>
           </>

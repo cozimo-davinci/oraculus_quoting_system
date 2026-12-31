@@ -2,6 +2,7 @@ import { z } from 'zod';
 import type { QuoteConfig, PriceBreakdown, DoorSeries } from '../pricing/types';
 import { CATALOG_VERSION } from '../catalog/standardLookup';
 import { CatalogPatchSchema } from '../catalog/effectiveCatalog';
+import { normalizeSupportedLanguageCode } from '../constants/languages';
 
 export type UserRole = 'user' | 'admin' | 'sysadmin';
 
@@ -38,6 +39,7 @@ export interface ActorContext {
   userId: string;
   email?: string;
   fullName?: string | null;
+  preferredLanguage?: string | null;
   role: UserRole;
   allowedSeries: ActiveDoorSeries[];
   accessToken: string;
@@ -315,9 +317,26 @@ export const ReassignQuoteSchema = z.object({
   targetUserId: z.string().uuid(),
 });
 
-export const UpdateOwnProfileSchema = z.object({
-  fullName: z.string().trim().max(120).nullable(),
-});
+export const SupportedLanguageCodeSchema = z
+  .string()
+  .trim()
+  .transform((val, ctx) => {
+    const canonical = normalizeSupportedLanguageCode(val);
+    if (!canonical) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Unsupported language code' });
+      return z.NEVER;
+    }
+    return canonical;
+  });
+
+export const UpdateOwnProfileSchema = z
+  .object({
+    fullName: z.string().trim().max(120).nullable().optional(),
+    preferredLanguage: SupportedLanguageCodeSchema.nullable().optional(),
+  })
+  .refine((data) => data.fullName !== undefined || data.preferredLanguage !== undefined, {
+    message: 'Provide fullName or preferredLanguage to update',
+  });
 
 export const QuotePresenceHeartbeatSchema = z.object({
   sessionId: z.string().trim().min(4).max(120),
@@ -457,8 +476,7 @@ export const SupportAttachmentSignSchema = z.object({
 });
 
 export const SupportTranslateSchema = z.object({
-  targetLang: z.string().trim().min(2).max(16),
-  targetLangName: z.string().trim().min(2).max(60).optional(),
+  targetLang: SupportedLanguageCodeSchema,
 });
 
 export const SupportMarkReadSchema = z.object({

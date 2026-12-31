@@ -90,7 +90,11 @@ export function ProfileDropdown() {
             'group/profile relative flex w-full items-center gap-2.5 rounded-xl border border-sidebar-border/80 bg-sidebar-accent/40 p-2 text-left transition-all duration-150 hover:bg-sidebar-accent focus:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer',
             'group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0 group-data-[collapsible=icon]:border-transparent group-data-[collapsible=icon]:bg-transparent'
           )}
-          aria-label="Open account menu"
+          aria-label={
+            unreadCount > 0
+              ? `Open account menu (${unreadCount} unread support message${unreadCount === 1 ? '' : 's'})`
+              : 'Open account menu'
+          }
         >
           <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-xs font-bold text-primary-foreground shadow-xs">
             {initials}

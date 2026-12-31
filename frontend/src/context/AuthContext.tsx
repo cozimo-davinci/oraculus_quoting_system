@@ -6,6 +6,8 @@ import {
   type UserRole,
 } from '@sliding-doors/shared';
 import API, { attemptRefresh, clearLastRefreshTs } from '@/services/api';
+import { queryClient } from '@/lib/queryClient';
+import { clearPreferredLanguageCache, setPreferredLanguageCache } from '@/constants/languages';
 import { clearAllPdfOptionSelections, clearCopiedLineItem } from '@/lib/lineItemClipboard';
 import { clearAllDraftBuffers } from '@/lib/draftCrashBuffer';
 
@@ -13,6 +15,7 @@ export interface AuthUser {
   id: string;
   email: string;
   fullName: string | null;
+  preferredLanguage: string | null;
   role: UserRole;
   allowedSeries: ActiveDoorSeries[];
 }
@@ -22,10 +25,18 @@ function parseAuthUser(raw: Record<string, unknown> | null | undefined): AuthUse
   const role = normalizeUserRole(raw.role);
   const allowedSeries = role === 'sysadmin' ? ['Capri', 'Amalfi'] as ActiveDoorSeries[] : normalizeAllowedSeries(raw.allowedSeries);
   const fullName = typeof raw.fullName === 'string' && raw.fullName.trim().length > 0 ? raw.fullName.trim() : null;
+  const preferredLanguage =
+    typeof raw.preferredLanguage === 'string' && raw.preferredLanguage.trim().length > 0
+      ? raw.preferredLanguage.trim()
+      : null;
+  if (preferredLanguage) {
+    setPreferredLanguageCache(preferredLanguage);
+  }
   return {
     id: String(raw.id),
     email: String(raw.email || ''),
     fullName,
+    preferredLanguage,
     role,
     allowedSeries,
   };
@@ -53,7 +64,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       return data?.authenticated ? parseAuthUser(data.user) : null;
     };
     try {
-      let parsed = await fetchMe();
+      const parsed = await fetchMe();
       if (parsed) {
         setUser(parsed);
         setIsAuthRedirecting(false);
@@ -91,6 +102,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       clearCopiedLineItem();
       clearAllDraftBuffers();
       clearAllPdfOptionSelections();
+      clearPreferredLanguageCache();
+      queryClient.clear();
       setIsAuthRedirecting(true);
       setUser(null);
     };
@@ -121,7 +134,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     clearCopiedLineItem();
     clearAllDraftBuffers();
     clearAllPdfOptionSelections();
+    clearPreferredLanguageCache();
     localStorage.removeItem('cctools-calc-session-id');
+    queryClient.clear();
     setUser(null);
   }, []);
 

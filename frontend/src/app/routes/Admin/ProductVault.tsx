@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useDebounce } from 'use-debounce';
 import {
@@ -176,12 +176,95 @@ function cleanEmptyPatch(patch: CatalogPatch): CatalogPatch {
   return next;
 }
 
+function stripBaselineEqualOverrides(patch: CatalogPatch): CatalogPatch {
+  const next = cleanEmptyPatch(patch);
+  if (next.rates) {
+    for (const [k, v] of Object.entries(next.rates) as Array<[keyof EffectiveCatalogRates, number | undefined]>) {
+      if (v === DEFAULT_CATALOG_RATES[k]) {
+        delete next.rates[k];
+      }
+    }
+  }
+
+  const pruneSeries = (
+    series: 'capri' | 'amalfi',
+    obj: NonNullable<CatalogPatch['capri']> | NonNullable<CatalogPatch['amalfi']> | undefined
+  ) => {
+    if (!obj) return;
+    if (obj.standardDoorPrices) {
+      for (const depth of DEPTH_OPTIONS) {
+        const table =
+          series === 'capri'
+            ? depth === 7.875
+              ? BASE_CATALOG.capriStandardSizes7_875
+              : BASE_CATALOG.capriStandardSizes5_875
+            : depth === 7.875
+              ? BASE_CATALOG.amalfiStandardSizes7_875
+              : BASE_CATALOG.amalfiStandardSizes5_875;
+        for (const panel of INSTALL_PANELS) {
+          for (const sz of table[panel] || []) {
+            const k = standardDoorPriceKey(sz.h, panel, sz.w, depth);
+            if (obj.standardDoorPrices[k] === sz.price) {
+              delete obj.standardDoorPrices[k];
+            }
+          }
+        }
+      }
+    }
+    if (obj.installOverrides) {
+      const baseInstalls =
+        series === 'capri' ? BASE_CATALOG.capriInstallPrices : BASE_CATALOG.amalfiInstallPrices;
+      for (const p of INSTALL_PANELS) {
+        for (const itype of INSTALL_TYPES) {
+          const k = `${p}|${itype}`;
+          if (obj.installOverrides[k] === baseInstalls[p][itype]) {
+            delete obj.installOverrides[k];
+          }
+        }
+      }
+    }
+    const extras = series === 'capri' ? CAPRI_EXTRA_OVERRIDES : AMALFI_EXTRA_OVERRIDES;
+    for (const item of extras) {
+      const map = (obj as Record<string, Record<string, number> | undefined>)[item.section];
+      if (map && item.base !== undefined && map[item.key] === item.base) {
+        delete map[item.key];
+      }
+    }
+  };
+
+  pruneSeries('capri', next.capri);
+  pruneSeries('amalfi', next.amalfi);
+
+  if (next.transomOverrides) {
+    const fieldMap = {
+      base: 'base',
+      lowE366: 'loe366',
+      i89: 'loei89',
+      triple: 'triple',
+      privacy: 'privacy',
+      paintPerSide: 'paint',
+    } as const;
+    for (const [sqftKey, row] of Object.entries(next.transomOverrides)) {
+      const baseRow = BASE_CATALOG.transomData[Number(sqftKey)];
+      if (!baseRow || !row) continue;
+      for (const [overrideField, baseField] of Object.entries(fieldMap) as Array<
+        [keyof typeof fieldMap, (typeof fieldMap)[keyof typeof fieldMap]]
+      >) {
+        if (row[overrideField] === baseRow[baseField]) {
+          delete row[overrideField];
+        }
+      }
+    }
+  }
+
+  return cleanEmptyPatch(next);
+}
+
 export default function ProductVault() {
   const qc = useQueryClient();
 
-  const [patch, setPatch] = useState<CatalogPatch>({});
-  const [changeSummary, setChangeSummary] = useState('');
-  const [localDirty, setLocalDirty] = useState(false);
+  const [editedPatch, setEditedPatch] = useState<CatalogPatch | null>(null);
+  const [editedSummary, setEditedSummary] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<VaultTab>('rates');
   const [vaultSearch, setVaultSearch] = useState('');
   const [debouncedVaultSearch] = useDebounce(vaultSearch, 180);
@@ -192,18 +275,18 @@ export default function ProductVault() {
   const [amalfiDepthFilter, setAmalfiDepthFilter] = useState<5.875 | 7.875>(5.875);
   const [amalfiPanelFilter, setAmalfiPanelFilter] = useState<PanelsCount>('2');
 
-  // Docs editor state
+  // Docs editor state (local overlay on top of server doc; cleared on topic switch or save)
   const [docSeries, setDocSeries] = useState<ActiveDoorSeries>('Capri');
   const [docTopic, setDocTopic] = useState('overview');
-  const [docTitle, setDocTitle] = useState('');
-  const [docContentMd, setDocContentMd] = useState('');
-  const [docSpecsText, setDocSpecsText] = useState('{}');
+  const [docDraft, setDocDraft] = useState<{ title: string; contentMd: string; specsText: string } | null>(null);
 
-  // Rollback confirm modal
+  // Confirmation dialogs
   const [rollbackTarget, setRollbackTarget] = useState<CatalogRevisionRecord | null>(null);
+  const [confirmAction, setConfirmAction] = useState<'publish' | 'discard' | null>(null);
 
   const draftQuery = useQuery<{ published: CatalogRevisionRecord; draft: CatalogRevisionRecord | null }>({
     queryKey: ['vault', 'draft'],
+    refetchOnWindowFocus: false,
     queryFn: async () => {
       const { data } = await API.get('/admin/vault/draft');
       return data;
@@ -220,46 +303,61 @@ export default function ProductVault() {
 
   const docsQuery = useQuery<{ docs: ProductVaultDocRecord[] }>({
     queryKey: ['vault', 'docs'],
+    refetchOnWindowFocus: false,
     queryFn: async () => {
       const { data } = await API.get('/admin/vault/docs');
       return data;
     },
   });
 
-  // Hydrate editor patch from saved draft (or published baseline if no draft exists)
-  useEffect(() => {
-    if (!draftQuery.data) return;
-    const source = draftQuery.data.draft ?? draftQuery.data.published;
-    setPatch(source.patch ?? {});
-    setChangeSummary(draftQuery.data.draft?.changeSummary ?? '');
-    setLocalDirty(false);
-  }, [draftQuery.data]);
+  const serverPatch = (draftQuery.data?.draft ?? draftQuery.data?.published)?.patch ?? {};
+  const serverSummary = draftQuery.data?.draft?.changeSummary ?? '';
+  const patch = editedPatch ?? serverPatch;
+  const changeSummary = editedSummary ?? serverSummary;
+  const localDirty = editedPatch !== null || editedSummary !== null;
 
-  // Hydrate selected doc
-  useEffect(() => {
-    const docs = docsQuery.data?.docs || [];
-    const match = docs.find((d) => d.series === docSeries && d.topic === docTopic);
-    if (match) {
-      setDocTitle(match.title);
-      setDocContentMd(match.contentMd);
-      setDocSpecsText(JSON.stringify(match.specsJson ?? {}, null, 2));
+  const matchedDoc = (docsQuery.data?.docs || []).find(
+    (d) => d.series === docSeries && d.topic === docTopic
+  );
+  const docTitle = docDraft?.title ?? matchedDoc?.title ?? '';
+  const docContentMd = docDraft?.contentMd ?? matchedDoc?.contentMd ?? '';
+  const docSpecsText =
+    docDraft?.specsText ?? (matchedDoc ? JSON.stringify(matchedDoc.specsJson ?? {}, null, 2) : '{}');
+
+  const updateDocDraft = (
+    updater: (cur: { title: string; contentMd: string; specsText: string }) => {
+      title: string;
+      contentMd: string;
+      specsText: string;
     }
-  }, [docsQuery.data, docSeries, docTopic]);
+  ) => {
+    setDocDraft((prev) =>
+      updater(
+        prev ?? {
+          title: matchedDoc?.title ?? '',
+          contentMd: matchedDoc?.contentMd ?? '',
+          specsText: matchedDoc ? JSON.stringify(matchedDoc.specsJson ?? {}, null, 2) : '{}',
+        }
+      )
+    );
+  };
+
+  const normalizedPatch = useMemo(() => stripBaselineEqualOverrides(patch), [patch]);
+  const publishedVersion = draftQuery.data?.published.version ?? 0;
 
   // Live deterministic browser-side smoke check
   const smokePreview = useMemo(() => {
     try {
-      const compiled = buildEffectiveCatalog(cleanEmptyPatch(patch), (draftQuery.data?.published.version ?? 0) + 1);
+      const compiled = buildEffectiveCatalog(normalizedPatch, publishedVersion + 1);
       const res = validateEffectiveCatalogSmoke(compiled);
       return { ok: true as const, samples: res.samples, error: null };
     } catch (err) {
       return { ok: false as const, samples: [], error: (err as Error).message };
     }
-  }, [patch, draftQuery.data?.published.version]);
+  }, [normalizedPatch, publishedVersion]);
 
   const updatePatch = (updater: (prev: CatalogPatch) => CatalogPatch) => {
-    setPatch((prev) => cleanEmptyPatch(updater(prev)));
-    setLocalDirty(true);
+    setEditedPatch((prev) => cleanEmptyPatch(updater(prev ?? serverPatch)));
   };
 
   const setRateOverride = (key: keyof EffectiveCatalogRates, rawVal: string) => {
@@ -270,8 +368,7 @@ export default function ProductVault() {
       } else {
         const num = Number(rawVal);
         if (Number.isFinite(num)) {
-          if (num === DEFAULT_CATALOG_RATES[key]) delete nextRates[key];
-          else nextRates[key] = num;
+          nextRates[key] = num;
         }
       }
       return { ...prev, rates: nextRates };
@@ -289,8 +386,7 @@ export default function ProductVault() {
       | 'brickmoldOverrides'
       | 'grillOverrides',
     key: string,
-    rawVal: string,
-    baselineVal?: number
+    rawVal: string
   ) => {
     updatePatch((prev) => {
       const seriesObj = { ...((prev[series] as Record<string, Record<string, number> | undefined>) ?? {}) };
@@ -300,8 +396,7 @@ export default function ProductVault() {
       } else {
         const num = Number(rawVal);
         if (Number.isFinite(num) && num >= 0) {
-          if (baselineVal !== undefined && num === baselineVal) delete mapObj[key];
-          else mapObj[key] = num;
+          mapObj[key] = num;
         }
       }
       seriesObj[section] = mapObj;
@@ -312,8 +407,7 @@ export default function ProductVault() {
   const setTransomOverride = (
     sqftKey: string,
     field: 'base' | 'lowE366' | 'i89' | 'triple' | 'privacy' | 'paintPerSide',
-    rawVal: string,
-    baselineVal: number
+    rawVal: string
   ) => {
     updatePatch((prev) => {
       const all = { ...(prev.transomOverrides ?? {}) };
@@ -323,8 +417,7 @@ export default function ProductVault() {
       } else {
         const num = Number(rawVal);
         if (Number.isFinite(num) && num >= 0) {
-          if (num === baselineVal) delete row[field];
-          else row[field] = num;
+          row[field] = num;
         }
       }
       if (Object.keys(row).length === 0) delete all[sqftKey];
@@ -333,17 +426,23 @@ export default function ProductVault() {
     });
   };
 
+  const normalizePatchOnBlur = () => {
+    setEditedPatch((prev) => (prev ? stripBaselineEqualOverrides(prev) : null));
+  };
+
   const saveDraftMutation = useMutation({
     mutationFn: async () => {
+      const cleaned = stripBaselineEqualOverrides(patch);
       const { data } = await API.put('/admin/vault/draft', {
-        patch: cleanEmptyPatch(patch),
+        patch: cleaned,
         changeSummary,
         expectedUpdatedAt: draftQuery.data?.draft?.updatedAt ?? null,
       });
       return data;
     },
     onSuccess: () => {
-      setLocalDirty(false);
+      setEditedPatch(null);
+      setEditedSummary(null);
       toast.success('Vault draft validated and saved.');
       qc.invalidateQueries({ queryKey: ['vault', 'draft'] });
     },
@@ -358,18 +457,26 @@ export default function ProductVault() {
       await API.delete('/admin/vault/draft');
     },
     onSuccess: () => {
+      setEditedPatch(null);
+      setEditedSummary(null);
+      setConfirmAction(null);
       toast.info('Draft discarded. Reverted to active published catalog.');
       qc.invalidateQueries({ queryKey: ['vault', 'draft'] });
+    },
+    onError: (err: unknown) => {
+      const axiosErr = err as { response?: { data?: { error?: string } } };
+      toast.error(axiosErr.response?.data?.error || 'Failed to discard draft.');
     },
   });
 
   const publishMutation = useMutation({
     mutationFn: async () => {
+      const cleaned = stripBaselineEqualOverrides(patch);
       // If user has unsaved local edits or no draft saved yet, save draft first then publish
       let expectedAt = draftQuery.data?.draft?.updatedAt ?? null;
       if (localDirty || !draftQuery.data?.draft) {
         const saved = await API.put('/admin/vault/draft', {
-          patch: cleanEmptyPatch(patch),
+          patch: cleaned,
           changeSummary,
           expectedUpdatedAt: expectedAt,
         });
@@ -382,7 +489,9 @@ export default function ProductVault() {
       return data as { published: CatalogRevisionRecord };
     },
     onSuccess: (res) => {
-      setLocalDirty(false);
+      setEditedPatch(null);
+      setEditedSummary(null);
+      setConfirmAction(null);
       toast.success(`Published ${res.published.versionLabel} live to all users.`);
       qc.invalidateQueries({ queryKey: ['vault'] });
       qc.invalidateQueries({ queryKey: ['catalog', 'active'] });
@@ -399,6 +508,8 @@ export default function ProductVault() {
       return data as { published: CatalogRevisionRecord; rolledBackFrom: number };
     },
     onSuccess: (res) => {
+      setEditedPatch(null);
+      setEditedSummary(null);
       setRollbackTarget(null);
       toast.success(`Rolled back to v${res.rolledBackFrom} (minted ${res.published.versionLabel}).`);
       qc.invalidateQueries({ queryKey: ['vault'] });
@@ -429,6 +540,7 @@ export default function ProductVault() {
       return data;
     },
     onSuccess: () => {
+      setDocDraft(null);
       toast.success(`Saved ${docSeries} / ${docTopic} documentation.`);
       qc.invalidateQueries({ queryKey: ['vault', 'docs'] });
     },
@@ -441,7 +553,7 @@ export default function ProductVault() {
   const published = draftQuery.data?.published;
   const savedDraft = draftQuery.data?.draft;
   const publishedJson = JSON.stringify(published?.patch ?? {}, null, 2);
-  const currentJson = JSON.stringify(cleanEmptyPatch(patch), null, 2);
+  const currentJson = JSON.stringify(normalizedPatch, null, 2);
   const hasDiffVsPublished = publishedJson !== currentJson;
 
   const capriStdTable =
@@ -619,6 +731,21 @@ export default function ProductVault() {
     );
   }
 
+  if (draftQuery.isError || !draftQuery.data) {
+    return (
+      <div className="mx-auto max-w-lg rounded-2xl border border-destructive/30 bg-card p-8 text-center shadow-xs space-y-3">
+        <AlertTriangle className="h-8 w-8 text-destructive mx-auto" />
+        <h2 className="text-lg font-bold text-foreground">Could not load Product Vault</h2>
+        <p className="text-xs text-muted-foreground">
+          Catalog editing is disabled until the active published revision can be loaded safely.
+        </p>
+        <Button type="button" onClick={() => void draftQuery.refetch()}>
+          <RotateCcw className="h-4 w-4 mr-1.5" /> Retry
+        </Button>
+      </div>
+    );
+  }
+
   return (
     <div className="w-full max-w-6xl mx-auto min-w-0 space-y-5 sm:space-y-6 pb-10">
       {/* Header Bar */}
@@ -658,13 +785,7 @@ export default function ProductVault() {
                 variant="outline"
                 size="sm"
                 className="flex-1 sm:flex-initial"
-                onClick={() => {
-                  if (savedDraft) discardDraftMutation.mutate();
-                  else {
-                    setPatch(published?.patch ?? {});
-                    setLocalDirty(false);
-                  }
-                }}
+                onClick={() => setConfirmAction('discard')}
                 disabled={discardDraftMutation.isPending}
               >
                 <Trash2 className="h-3.5 w-3.5 mr-1.5" /> Discard
@@ -687,7 +808,7 @@ export default function ProductVault() {
             <Button
               size="sm"
               className="flex-1 sm:flex-initial"
-              onClick={() => publishMutation.mutate()}
+              onClick={() => setConfirmAction('publish')}
               disabled={!smokePreview.ok || (!hasDiffVsPublished && !savedDraft) || publishMutation.isPending}
             >
               {publishMutation.isPending ? (
@@ -704,8 +825,7 @@ export default function ProductVault() {
           <Input
             value={changeSummary}
             onChange={(e) => {
-              setChangeSummary(e.target.value);
-              setLocalDirty(true);
+              setEditedSummary(e.target.value);
             }}
             placeholder="Release notes / change summary (e.g., Q1 2027 paint & retractable screen update)..."
             className="bg-background border-input text-sm"
@@ -870,7 +990,9 @@ export default function ProductVault() {
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <Label className="text-xs font-semibold">{field.label}</Label>
+                    <Label htmlFor={`vault-rate-${field.key}`} className="text-xs font-semibold">
+                      {field.label}
+                    </Label>
                     {isOverridden && (
                       <button
                         type="button"
@@ -882,11 +1004,13 @@ export default function ProductVault() {
                     )}
                   </div>
                   <Input
+                    id={`vault-rate-${field.key}`}
                     type="number"
                     step={field.step}
                     value={currentVal ?? ''}
                     placeholder={String(DEFAULT_CATALOG_RATES[field.key])}
                     onChange={(e) => setRateOverride(field.key, e.target.value)}
+                    onBlur={normalizePatchOnBlur}
                     className="h-9 bg-card border-input font-mono text-sm"
                   />
                   <p className="text-[11px] text-muted-foreground">{field.hint}</p>
@@ -905,10 +1029,16 @@ export default function ProductVault() {
                 <p className="text-xs text-muted-foreground">Raw manufacturer list price overrides per door size.</p>
               </div>
               <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                {q && (
+                  <Badge variant="secondary" className="text-[10px]">
+                    Searching all depths &amp; panels
+                  </Badge>
+                )}
                 {([5.875, 7.875] as const).map((d) => (
                   <Button
                     key={d}
                     size="sm"
+                    disabled={Boolean(q)}
                     variant={capriDepthFilter === d ? 'default' : 'outline'}
                     onClick={() => setCapriDepthFilter(d)}
                   >
@@ -919,6 +1049,7 @@ export default function ProductVault() {
                   <Button
                     key={p}
                     size="sm"
+                    disabled={Boolean(q)}
                     variant={capriPanelFilter === p ? 'default' : 'outline'}
                     onClick={() => setCapriPanelFilter(p)}
                   >
@@ -955,11 +1086,13 @@ export default function ProductVault() {
                       type="number"
                       min={0}
                       step="1"
+                      aria-label={`Capri ${sz.label} (${depth} inch, ${panel}-panel) price override`}
                       value={ov ?? ''}
                       placeholder={String(sz.price)}
                       onChange={(e) =>
-                        setSeriesMapOverride('capri', 'standardDoorPrices', key, e.target.value, sz.price)
+                        setSeriesMapOverride('capri', 'standardDoorPrices', key, e.target.value)
                       }
+                      onBlur={normalizePatchOnBlur}
                       className="h-8 bg-card font-mono text-sm"
                     />
                   </div>
@@ -977,15 +1110,17 @@ export default function ProductVault() {
                   const ov = patch.capri?.installOverrides?.[key];
                   return (
                     <div key={key} className="space-y-1">
-                      <Label className="text-[11px] text-muted-foreground capitalize">
+                      <Label htmlFor={`capri-install-${key}`} className="text-[11px] text-muted-foreground capitalize">
                         {p}P {itype}
                       </Label>
                       <Input
+                        id={`capri-install-${key}`}
                         type="number"
                         min={0}
                         value={ov ?? ''}
                         placeholder={String(base)}
-                        onChange={(e) => setSeriesMapOverride('capri', 'installOverrides', key, e.target.value, base)}
+                        onChange={(e) => setSeriesMapOverride('capri', 'installOverrides', key, e.target.value)}
+                        onBlur={normalizePatchOnBlur}
                         className="h-8 bg-background font-mono text-xs"
                       />
                     </div>
@@ -1002,15 +1137,19 @@ export default function ProductVault() {
                   const ov = patch.capri?.[item.section]?.[item.key];
                   return (
                     <div key={`${item.section}-${item.key}`} className="space-y-1">
-                      <Label className="text-[11px] text-muted-foreground">{item.label}</Label>
+                      <Label htmlFor={`capri-${item.section}-${item.key}`} className="text-[11px] text-muted-foreground">
+                        {item.label}
+                      </Label>
                       <Input
+                        id={`capri-${item.section}-${item.key}`}
                         type="number"
                         min={0}
                         value={ov ?? ''}
                         placeholder={String(item.base)}
                         onChange={(e) =>
-                          setSeriesMapOverride('capri', item.section, item.key, e.target.value, item.base)
+                          setSeriesMapOverride('capri', item.section, item.key, e.target.value)
                         }
+                        onBlur={normalizePatchOnBlur}
                         className="h-8 bg-background font-mono text-xs"
                       />
                     </div>
@@ -1030,10 +1169,16 @@ export default function ProductVault() {
                 <p className="text-xs text-muted-foreground">Raw manufacturer list price overrides per door size.</p>
               </div>
               <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+                {q && (
+                  <Badge variant="secondary" className="text-[10px]">
+                    Searching all depths &amp; panels
+                  </Badge>
+                )}
                 {([5.875, 7.875] as const).map((d) => (
                   <Button
                     key={d}
                     size="sm"
+                    disabled={Boolean(q)}
                     variant={amalfiDepthFilter === d ? 'default' : 'outline'}
                     onClick={() => setAmalfiDepthFilter(d)}
                   >
@@ -1044,6 +1189,7 @@ export default function ProductVault() {
                   <Button
                     key={p}
                     size="sm"
+                    disabled={Boolean(q)}
                     variant={amalfiPanelFilter === p ? 'default' : 'outline'}
                     onClick={() => setAmalfiPanelFilter(p)}
                   >
@@ -1080,11 +1226,13 @@ export default function ProductVault() {
                       type="number"
                       min={0}
                       step="1"
+                      aria-label={`Amalfi ${sz.label} (${depth} inch, ${panel}-panel) price override`}
                       value={ov ?? ''}
                       placeholder={String(sz.price)}
                       onChange={(e) =>
-                        setSeriesMapOverride('amalfi', 'standardDoorPrices', key, e.target.value, sz.price)
+                        setSeriesMapOverride('amalfi', 'standardDoorPrices', key, e.target.value)
                       }
+                      onBlur={normalizePatchOnBlur}
                       className="h-8 bg-card font-mono text-sm"
                     />
                   </div>
@@ -1101,15 +1249,17 @@ export default function ProductVault() {
                   const ov = patch.amalfi?.installOverrides?.[key];
                   return (
                     <div key={key} className="space-y-1">
-                      <Label className="text-[11px] text-muted-foreground capitalize">
+                      <Label htmlFor={`amalfi-install-${key}`} className="text-[11px] text-muted-foreground capitalize">
                         {p}P {itype}
                       </Label>
                       <Input
+                        id={`amalfi-install-${key}`}
                         type="number"
                         min={0}
                         value={ov ?? ''}
                         placeholder={String(base)}
-                        onChange={(e) => setSeriesMapOverride('amalfi', 'installOverrides', key, e.target.value, base)}
+                        onChange={(e) => setSeriesMapOverride('amalfi', 'installOverrides', key, e.target.value)}
+                        onBlur={normalizePatchOnBlur}
                         className="h-8 bg-background font-mono text-xs"
                       />
                     </div>
@@ -1125,15 +1275,19 @@ export default function ProductVault() {
                   const ov = patch.amalfi?.[item.section]?.[item.key];
                   return (
                     <div key={`${item.section}-${item.key}`} className="space-y-1">
-                      <Label className="text-[11px] text-muted-foreground">{item.label}</Label>
+                      <Label htmlFor={`amalfi-${item.section}-${item.key}`} className="text-[11px] text-muted-foreground">
+                        {item.label}
+                      </Label>
                       <Input
+                        id={`amalfi-${item.section}-${item.key}`}
                         type="number"
                         min={0}
                         value={ov ?? ''}
                         placeholder={item.base !== undefined ? String(item.base) : 'Table default'}
                         onChange={(e) =>
-                          setSeriesMapOverride('amalfi', item.section, item.key, e.target.value, item.base)
+                          setSeriesMapOverride('amalfi', item.section, item.key, e.target.value)
                         }
+                        onBlur={normalizePatchOnBlur}
                         className="h-8 bg-background font-mono text-xs"
                       />
                     </div>
@@ -1187,9 +1341,11 @@ export default function ProductVault() {
                           <Input
                             type="number"
                             min={0}
+                            aria-label={`Transom ${sqftKey} sq ft ${col.field} override`}
                             value={ov?.[col.field] ?? ''}
                             placeholder={String(col.baseVal)}
-                            onChange={(e) => setTransomOverride(sqftKey, col.field, e.target.value, col.baseVal)}
+                            onChange={(e) => setTransomOverride(sqftKey, col.field, e.target.value)}
+                            onBlur={normalizePatchOnBlur}
                             className="h-7 w-20 bg-background font-mono text-xs px-2"
                           />
                         </td>
@@ -1220,6 +1376,7 @@ export default function ProductVault() {
                   onClick={() => {
                     setDocSeries(s);
                     setDocTopic('overview');
+                    setDocDraft(null);
                   }}
                 >
                   {s}
@@ -1240,6 +1397,7 @@ export default function ProductVault() {
                   onClick={() => {
                     setDocSeries(d.series);
                     setDocTopic(d.topic);
+                    setDocDraft(null);
                   }}
                   className={`w-full rounded-lg px-3 py-2 text-left text-xs font-medium transition-colors cursor-pointer ${
                     docTopic === d.topic && docSeries === d.series
@@ -1262,9 +1420,11 @@ export default function ProductVault() {
                 onClick={() => {
                   const slug = `custom-${Date.now().toString().slice(-4)}`;
                   setDocTopic(slug);
-                  setDocTitle(`${docSeries} — New Topic`);
-                  setDocContentMd('');
-                  setDocSpecsText('{}');
+                  setDocDraft({
+                    title: `${docSeries} — New Topic`,
+                    contentMd: '',
+                    specsText: '{}',
+                  });
                 }}
               >
                 <Plus className="h-3.5 w-3.5 mr-1" /> New Topic
@@ -1274,39 +1434,46 @@ export default function ProductVault() {
             <div className="space-y-3 min-w-0">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <Label className="text-xs">Topic Slug</Label>
+                  <Label htmlFor="vault-doc-topic" className="text-xs">Topic Slug</Label>
                   <Input
+                    id="vault-doc-topic"
                     value={docTopic}
-                    onChange={(e) => setDocTopic(e.target.value)}
+                    onChange={(e) => {
+                      updateDocDraft((cur) => cur);
+                      setDocTopic(e.target.value);
+                    }}
                     placeholder="e.g. warranty, installation"
                     className="bg-background font-mono text-xs"
                   />
                 </div>
                 <div className="space-y-1">
-                  <Label className="text-xs">Title</Label>
+                  <Label htmlFor="vault-doc-title" className="text-xs">Title</Label>
                   <Input
+                    id="vault-doc-title"
                     value={docTitle}
-                    onChange={(e) => setDocTitle(e.target.value)}
+                    onChange={(e) => updateDocDraft((cur) => ({ ...cur, title: e.target.value }))}
                     placeholder="Document title"
                     className="bg-background text-sm"
                   />
                 </div>
               </div>
               <div className="space-y-1">
-                <Label className="text-xs">Technical Specification (Markdown)</Label>
+                <Label htmlFor="vault-doc-markdown" className="text-xs">Technical Specification (Markdown)</Label>
                 <Textarea
+                  id="vault-doc-markdown"
                   value={docContentMd}
-                  onChange={(e) => setDocContentMd(e.target.value)}
+                  onChange={(e) => updateDocDraft((cur) => ({ ...cur, contentMd: e.target.value }))}
                   rows={6}
                   className="bg-background text-sm"
                   placeholder="Write product details, limits, warranty, and quoting rules..."
                 />
               </div>
               <div className="space-y-1">
-                <Label className="text-xs">Structured Specs (JSON)</Label>
+                <Label htmlFor="vault-doc-specs" className="text-xs">Structured Specs (JSON)</Label>
                 <Textarea
+                  id="vault-doc-specs"
                   value={docSpecsText}
-                  onChange={(e) => setDocSpecsText(e.target.value)}
+                  onChange={(e) => updateDocDraft((cur) => ({ ...cur, specsText: e.target.value }))}
                   rows={5}
                   className="bg-background font-mono text-xs"
                 />
@@ -1382,7 +1549,10 @@ export default function ProductVault() {
         </TabsContent>
       </Tabs>
 
-      <AlertDialog open={Boolean(rollbackTarget)} onOpenChange={(o) => !o && setRollbackTarget(null)}>
+      <AlertDialog
+        open={Boolean(rollbackTarget)}
+        onOpenChange={(o) => !rollbackMutation.isPending && !o && setRollbackTarget(null)}
+      >
         <AlertDialogContent className="bg-card border-border text-foreground">
           <AlertDialogHeader>
             <AlertDialogTitle>Roll back catalog to {rollbackTarget?.versionLabel}?</AlertDialogTitle>
@@ -1393,12 +1563,96 @@ export default function ProductVault() {
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogCancel disabled={rollbackMutation.isPending}>Cancel</AlertDialogCancel>
             <AlertDialogAction
-              onClick={() => rollbackTarget && rollbackMutation.mutate(rollbackTarget.version)}
+              onClick={(e) => {
+                e.preventDefault();
+                if (rollbackTarget) rollbackMutation.mutate(rollbackTarget.version);
+              }}
               disabled={rollbackMutation.isPending}
             >
-              Confirm Rollback
+              {rollbackMutation.isPending ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" /> Rolling back...
+                </>
+              ) : (
+                'Confirm Rollback'
+              )}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={confirmAction === 'publish'}
+        onOpenChange={(o) => !publishMutation.isPending && !o && setConfirmAction(null)}
+      >
+        <AlertDialogContent className="bg-card border-border text-foreground">
+          <AlertDialogHeader>
+            <AlertDialogTitle>Publish catalog changes live?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This publishes version <strong>v{(published?.version ?? 0) + 1}</strong> to all active users, updates live
+              Calculator pricing, and invalidates cached PDFs.
+              {changeSummary.trim() ? ` Release note: "${changeSummary.trim()}".` : ''}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={publishMutation.isPending}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              onClick={(e) => {
+                e.preventDefault();
+                publishMutation.mutate();
+              }}
+              disabled={publishMutation.isPending}
+            >
+              {publishMutation.isPending ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" /> Publishing...
+                </>
+              ) : (
+                'Publish Live'
+              )}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={confirmAction === 'discard'}
+        onOpenChange={(o) => !discardDraftMutation.isPending && !o && setConfirmAction(null)}
+      >
+        <AlertDialogContent className="bg-card border-border text-foreground">
+          <AlertDialogHeader>
+            <AlertDialogTitle className="text-destructive">Discard unpublished draft edits?</AlertDialogTitle>
+            <AlertDialogDescription>
+              All unsaved changes and any saved draft will be reverted back to the currently published catalog (
+              <strong>{published?.versionLabel || 'live'}</strong>). This cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={discardDraftMutation.isPending}>Keep Editing</AlertDialogCancel>
+            <AlertDialogAction
+              className="bg-destructive text-white hover:bg-destructive/90"
+              onClick={(e) => {
+                e.preventDefault();
+                if (savedDraft) {
+                  discardDraftMutation.mutate();
+                } else {
+                  setEditedPatch(null);
+                  setEditedSummary(null);
+                  setConfirmAction(null);
+                  toast.info('Unsaved edits reverted to published catalog.');
+                }
+              }}
+              disabled={discardDraftMutation.isPending}
+            >
+              {discardDraftMutation.isPending ? (
+                <>
+                  <Loader2 className="h-3.5 w-3.5 mr-1.5 animate-spin" /> Discarding...
+                </>
+              ) : (
+                'Discard Changes'
+              )}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

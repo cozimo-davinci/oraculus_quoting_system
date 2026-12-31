@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useDebounce } from 'use-debounce';
 import {
+  AlertTriangle,
   ArrowLeft,
   ArrowUp,
   CheckCircle2,
@@ -16,6 +17,7 @@ import {
   MessageSquare,
   Mic,
   Paperclip,
+  RefreshCw,
   Reply,
   RotateCcw,
   Search,
@@ -31,6 +33,16 @@ import API from '@/services/api';
 import { useAuth } from '@/context/AuthContext';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import { LetterLimit } from '@/components/ui/viora/letter-limit';
 import {
   SupportMessageBubble,
@@ -39,6 +51,7 @@ import {
 } from '@/components/support/SupportMessageBubble';
 import { SupportSharedMediaDialog } from '@/components/support/SupportSharedMediaDialog';
 import {
+  deletePendingSupportAttachment,
   formatBytes,
   uploadSupportAttachment,
   type UploadedSupportAttachment,
@@ -129,8 +142,8 @@ export default function Support() {
   const [debouncedThreadSearch] = useDebounce(threadSearch, 250);
   const [mobileShowChat, setMobileShowChat] = useState(false);
 
-  // Composer state
-  const [draftBody, setDraftBody] = useState('');
+  // Composer state (per-thread text drafts prevent cross-thread leak)
+  const [draftsByThread, setDraftsByThread] = useState<Record<string, string>>({});
   const [replyTo, setReplyTo] = useState<SupportMessageItem | null>(null);
   const [pendingAttachments, setPendingAttachments] = useState<UploadedSupportAttachment[]>([]);
   const [isUploading, setIsUploading] = useState(false);
@@ -142,12 +155,24 @@ export default function Support() {
   const recordChunksRef = useRef<Blob[]>([]);
   const recordStartRef = useRef<number>(0);
   const recordTimerRef = useRef<number | null>(null);
+  const recordingSecRef = useRef<number>(0);
+  const cancelRecordingRef = useRef<boolean>(false);
 
   // Pagination (older messages loaded via cursor)
   const [olderMessages, setOlderMessages] = useState<SupportMessageItem[]>([]);
   const [olderCursor, setOlderCursor] = useState<string | null>(null);
   const [hasMoreOlder, setHasMoreOlder] = useState(false);
   const [isLoadingOlder, setIsLoadingOlder] = useState(false);
+  const olderLoadedAtRef = useRef<number | null>(null);
+
+  // Delete confirmation dialog
+  const [deleteTargetMsg, setDeleteTargetMsg] = useState<SupportMessageItem | null>(null);
+  const [isDeletingMsg, setIsDeletingMsg] = useState(false);
+
+  // Tab visibility state for immediate read-receipt dispatch on tab return
+  const [isTabVisible, setIsTabVisible] = useState<boolean>(() =>
+    typeof document === 'undefined' ? true : document.visibilityState === 'visible'
+  );
 
   // In-chat search & Shared Media modal
   const [showInChatSearch, setShowInChatSearch] = useState(false);
@@ -160,14 +185,18 @@ export default function Support() {
   // Translations map (ephemeral UI toggle + server cached)
   const [translations, setTranslations] = useState<Record<string, MessageTranslationState>>({});
   const [translatingId, setTranslatingId] = useState<string | null>(null);
-  const preferredLang = getDefaultPreferredLanguage();
+  const preferredLang = getDefaultPreferredLanguage(user?.preferredLanguage);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const feedRef = useRef<HTMLDivElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const lastThreadRef = useRef<string | null>(null);
+  const activeThreadRef = useRef<string | null>(null);
+  const lastLatestMsgIdRef = useRef<string | null>(null);
+  const forceScrollBottomRef = useRef<boolean>(false);
 
-  const { data, isLoading, isFetching } = useQuery<SupportMessagesResponse>({
+  const { data, isLoading, isFetching, isError, refetch } = useQuery<SupportMessagesResponse>({
     queryKey: [
       'support',
       'messages',
@@ -189,24 +218,77 @@ export default function Support() {
   });
 
   const activeThreadId = isSysAdmin ? selectedThreadId || data?.threadUserId || null : user?.id || null;
+  activeThreadRef.current = activeThreadId;
+  const draftKey = activeThreadId || '__default__';
+  const draftBody = draftsByThread[draftKey] ?? '';
+  const setDraftBody = useCallback(
+    (next: string) => {
+      setDraftsByThread((prev) => ({ ...prev, [draftKey]: next }));
+    },
+    [draftKey]
+  );
+
   const activeThreadStatus = data?.threadStatus ?? 'open';
   const maxUploadBytes = data?.maxUploadBytes ?? 10 * 1024 * 1024;
   const threads = data?.threads || [];
   const latestMessages = data?.messages || [];
 
+  useEffect(() => {
+    if (typeof document === 'undefined') return;
+    const onVisibilityChange = () => {
+      setIsTabVisible(document.visibilityState === 'visible');
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => document.removeEventListener('visibilitychange', onVisibilityChange);
+  }, []);
+
+  const stopRecording = useCallback((discard: boolean) => {
+    if (recordTimerRef.current !== null) {
+      window.clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (discard) {
+      cancelRecordingRef.current = true;
+    }
+    const rec = mediaRecorderRef.current;
+    if (rec && rec.state !== 'inactive') {
+      rec.stop();
+    }
+    setIsRecording(false);
+    setRecordingSec(0);
+    recordingSecRef.current = 0;
+  }, []);
+
   // Reset older pagination / composer thread-scoped state when switching threads
   useEffect(() => {
     if (lastThreadRef.current !== activeThreadId) {
       lastThreadRef.current = activeThreadId;
+      stopRecording(true);
       setOlderMessages([]);
+      olderLoadedAtRef.current = null;
       setOlderCursor(data?.nextCursor ?? null);
       setHasMoreOlder(Boolean(data?.hasMore));
       setReplyTo(null);
       setPendingAttachments([]);
       setInChatQuery('');
       setShowInChatSearch(false);
+      lastLatestMsgIdRef.current = null;
+      forceScrollBottomRef.current = true;
     }
-  }, [activeThreadId, data?.hasMore, data?.nextCursor]);
+  }, [activeThreadId, data?.hasMore, data?.nextCursor, stopRecording]);
+
+  // If older paginated messages have been held >45 min, reset older pages so expired 1h signed URLs are not left broken
+  useEffect(() => {
+    if (olderMessages.length === 0 || !olderLoadedAtRef.current) return;
+    const remainingMs = Math.max(1000, 45 * 60_000 - (Date.now() - olderLoadedAtRef.current));
+    const timer = window.setTimeout(() => {
+      setOlderMessages([]);
+      olderLoadedAtRef.current = null;
+      setOlderCursor(data?.nextCursor ?? null);
+      setHasMoreOlder(Boolean(data?.hasMore));
+    }, remainingMs);
+    return () => window.clearTimeout(timer);
+  }, [olderMessages.length, data?.nextCursor, data?.hasMore]);
 
   useEffect(() => {
     if (olderMessages.length === 0) {
@@ -286,37 +368,49 @@ export default function Support() {
       hasUnreadIncoming &&
       activeThreadId &&
       !markReadMutation.isPending &&
-      document.visibilityState === 'visible'
+      isTabVisible
     ) {
       markReadMutation.mutate(activeThreadId);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [hasUnreadIncoming, activeThreadId]);
+  }, [hasUnreadIncoming, activeThreadId, isTabVisible]);
+
+  const latestLastMessageId = latestMessages.length > 0 ? latestMessages[latestMessages.length - 1].id : null;
 
   useEffect(() => {
-    if (!showInChatSearch && olderMessages.length === 0) {
+    if (showInChatSearch) return;
+    const isNewTail = latestLastMessageId !== lastLatestMsgIdRef.current;
+    if (!forceScrollBottomRef.current && !isNewTail) return;
+
+    const feed = feedRef.current;
+    const isNearBottom = !feed || feed.scrollHeight - feed.scrollTop - feed.clientHeight <= 140;
+    const shouldScroll = forceScrollBottomRef.current || lastLatestMsgIdRef.current === null || isNearBottom;
+
+    lastLatestMsgIdRef.current = latestLastMessageId;
+    if (shouldScroll) {
+      forceScrollBottomRef.current = false;
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [latestMessages.length, activeThreadId, showInChatSearch, olderMessages.length]);
+  }, [latestLastMessageId, activeThreadId, showInChatSearch]);
 
   useEffect(() => {
     return () => {
-      if (recordTimerRef.current !== null) window.clearInterval(recordTimerRef.current);
-      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
-        mediaRecorderRef.current.stop();
-      }
+      stopRecording(true);
     };
-  }, []);
+  }, [stopRecording]);
 
   const handleLoadOlder = async () => {
     if (!activeThreadId || !olderCursor || isLoadingOlder) return;
+    const targetThread = activeThreadId;
     setIsLoadingOlder(true);
     try {
       const { data: res } = await API.get('/support/messages', {
-        params: { threadUserId: activeThreadId, before: olderCursor, limit: 50 },
+        params: { threadUserId: targetThread, before: olderCursor, limit: 50 },
       });
+      if (activeThreadRef.current !== targetThread) return;
       const olderBatch = (res?.messages || []) as SupportMessageItem[];
       setOlderMessages((prev) => [...olderBatch, ...prev]);
+      olderLoadedAtRef.current = Date.now();
       setOlderCursor(res?.nextCursor ?? null);
       setHasMoreOlder(Boolean(res?.hasMore));
     } catch {
@@ -337,6 +431,7 @@ export default function Support() {
       return res;
     },
     onSuccess: () => {
+      forceScrollBottomRef.current = true;
       setDraftBody('');
       setReplyTo(null);
       setPendingAttachments([]);
@@ -373,6 +468,7 @@ export default function Support() {
       toast.error('Select a user thread before attaching files.');
       return;
     }
+    const targetThread = activeThreadId;
     const remainingSlots = Math.max(0, 5 - pendingAttachments.length);
     if (remainingSlots === 0) {
       toast.error('Maximum 5 attachments per message.');
@@ -386,8 +482,12 @@ export default function Support() {
         try {
           const uploaded = await uploadSupportAttachment(file, {
             maxBytes: maxUploadBytes,
-            threadUserId: isSysAdmin && activeThreadId ? activeThreadId : undefined,
+            threadUserId: isSysAdmin && targetThread ? targetThread : undefined,
           });
+          if (activeThreadRef.current !== targetThread) {
+            void deletePendingSupportAttachment(uploaded.attachmentId);
+            continue;
+          }
           setPendingAttachments((prev) => [...prev, uploaded]);
           if (uploaded.compressed && uploaded.originalBytes) {
             toast.info(
@@ -406,12 +506,7 @@ export default function Support() {
 
   const handleToggleRecording = async () => {
     if (isRecording) {
-      mediaRecorderRef.current?.stop();
-      setIsRecording(false);
-      if (recordTimerRef.current !== null) {
-        window.clearInterval(recordTimerRef.current);
-        recordTimerRef.current = null;
-      }
+      stopRecording(false);
       return;
     }
 
@@ -419,25 +514,34 @@ export default function Support() {
       toast.error('Select a user thread before recording a voice note.');
       return;
     }
-    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
       toast.error('Microphone recording is not supported in this browser.');
       return;
     }
 
+    const targetThread = activeThreadId;
+    let stream: MediaStream | null = null;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const preferredMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
-        ? 'audio/webm;codecs=opus'
-        : MediaRecorder.isTypeSupported('audio/mp4')
-          ? 'audio/mp4'
-          : 'audio/webm';
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const candidates = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/webm', 'audio/ogg;codecs=opus'];
+      const preferredMime =
+        typeof MediaRecorder.isTypeSupported === 'function'
+          ? candidates.find((c) => MediaRecorder.isTypeSupported(c))
+          : undefined;
 
-      const recorder = new MediaRecorder(stream, {
-        mimeType: preferredMime,
-        audioBitsPerSecond: 48_000,
-      });
+      const options: MediaRecorderOptions = preferredMime
+        ? { mimeType: preferredMime, audioBitsPerSecond: 48_000 }
+        : { audioBitsPerSecond: 48_000 };
+
+      const recorder = new MediaRecorder(stream, options);
+      cancelRecordingRef.current = false;
       recordChunksRef.current = [];
       recordStartRef.current = Date.now();
+      recordingSecRef.current = 0;
       setRecordingSec(0);
 
       recorder.ondataavailable = (ev) => {
@@ -445,21 +549,39 @@ export default function Support() {
       };
 
       recorder.onstop = () => {
-        stream.getTracks().forEach((t) => t.stop());
+        stream?.getTracks().forEach((t) => t.stop());
+        if (cancelRecordingRef.current) {
+          cancelRecordingRef.current = false;
+          recordChunksRef.current = [];
+          return;
+        }
         const durationSec = Math.max(1, Math.round((Date.now() - recordStartRef.current) / 1000));
-        const baseMime = preferredMime.split(';')[0];
-        const ext = baseMime === 'audio/mp4' ? 'm4a' : 'webm';
+        const rawMime = (recorder.mimeType || preferredMime || 'audio/webm').split(';')[0].trim().toLowerCase();
+        const baseMime =
+          rawMime === 'audio/mp4' || rawMime === 'audio/ogg' || rawMime === 'audio/webm'
+            ? rawMime
+            : 'audio/webm';
+        const ext = baseMime === 'audio/mp4' ? 'm4a' : baseMime === 'audio/ogg' ? 'ogg' : 'webm';
         const blob = new Blob(recordChunksRef.current, { type: baseMime });
-        if (blob.size < 500) return;
+        recordChunksRef.current = [];
+
+        if (blob.size < 500) {
+          toast.info('Voice recording was too short to send.');
+          return;
+        }
 
         const audioFile = new File([blob], `voice-note-${Date.now()}.${ext}`, { type: baseMime });
         setIsUploading(true);
         void uploadSupportAttachment(audioFile, {
           maxBytes: maxUploadBytes,
-          threadUserId: isSysAdmin && activeThreadId ? activeThreadId : undefined,
+          threadUserId: isSysAdmin && targetThread ? targetThread : undefined,
           durationSec,
         })
           .then((uploaded) => {
+            if (activeThreadRef.current !== targetThread) {
+              void deletePendingSupportAttachment(uploaded.attachmentId);
+              return;
+            }
             setPendingAttachments((prev) => [...prev, uploaded]);
             toast.success('Voice note ready to send.');
           })
@@ -473,21 +595,16 @@ export default function Support() {
       recorder.start();
       setIsRecording(true);
       recordTimerRef.current = window.setInterval(() => {
-        setRecordingSec((s) => {
-          if (s >= 299) {
-            recorder.stop();
-            setIsRecording(false);
-            if (recordTimerRef.current !== null) {
-              window.clearInterval(recordTimerRef.current);
-              recordTimerRef.current = null;
-            }
-            toast.info('Voice recording reached the 5-minute limit.');
-            return 300;
-          }
-          return s + 1;
-        });
+        recordingSecRef.current += 1;
+        if (recordingSecRef.current >= 300) {
+          stopRecording(false);
+          toast.info('Voice recording reached the 5-minute limit.');
+          return;
+        }
+        setRecordingSec(recordingSecRef.current);
       }, 1000);
     } catch {
+      stream?.getTracks().forEach((t) => t.stop());
       toast.error('Microphone access denied or unavailable.');
     }
   };
@@ -513,8 +630,12 @@ export default function Support() {
 
   const handleEditMessage = async (messageId: string, body: string) => {
     try {
-      await API.patch(`/support/messages/${encodeURIComponent(messageId)}`, { body });
+      const { data: res } = await API.patch(`/support/messages/${encodeURIComponent(messageId)}`, { body });
       toast.success('Message updated.');
+      const editedAt = String(res?.message?.edited_at || new Date().toISOString());
+      setOlderMessages((prev) =>
+        prev.map((m) => (m.id === messageId ? { ...m, body, edited_at: editedAt } : m))
+      );
       setTranslations((prev) => {
         const next = { ...prev };
         delete next[messageId];
@@ -528,24 +649,42 @@ export default function Support() {
     }
   };
 
-  const handleDeleteMessage = async (messageId: string) => {
+  const handleConfirmDeleteMessage = async () => {
+    if (!deleteTargetMsg || isDeletingMsg) return;
+    const messageId = deleteTargetMsg.id;
+    setIsDeletingMsg(true);
     try {
       await API.delete(`/support/messages/${encodeURIComponent(messageId)}`);
+      const deletedAt = new Date().toISOString();
+      setOlderMessages((prev) =>
+        prev.map((m) =>
+          m.id === messageId
+            ? { ...m, body: '', deleted_at: deletedAt, has_media: false, attachments: [], reply_to: null }
+            : m
+        )
+      );
+      setTranslations((prev) => {
+        const next = { ...prev };
+        delete next[messageId];
+        return next;
+      });
+      setDeleteTargetMsg(null);
       toast.success('Message deleted.');
       await queryClient.invalidateQueries({ queryKey: ['support', 'messages'] });
       await queryClient.invalidateQueries({ queryKey: ['support', 'media', activeThreadId] });
     } catch (err: unknown) {
       const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error;
       toast.error(msg || 'Failed to delete message.');
+    } finally {
+      setIsDeletingMsg(false);
     }
   };
 
-  const handleTranslateMessage = async (messageId: string, targetLang: string, targetLangName: string) => {
+  const handleTranslateMessage = async (messageId: string, targetLang: string) => {
     setTranslatingId(messageId);
     try {
       const { data: res } = await API.post(`/support/messages/${encodeURIComponent(messageId)}/translate`, {
         targetLang,
-        targetLangName,
       });
       setTranslations((prev) => ({
         ...prev,
@@ -558,6 +697,21 @@ export default function Support() {
         },
       }));
       if (res.sourceTranscript) {
+        const transcriptStr = String(res.sourceTranscript);
+        setOlderMessages((prev) =>
+          prev.map((m) =>
+            m.id === messageId
+              ? {
+                  ...m,
+                  attachments: m.attachments.map((att, idx) =>
+                    att.kind === 'audio' && idx === m.attachments.findIndex((a) => a.kind === 'audio')
+                      ? { ...att, transcriptText: transcriptStr }
+                      : att
+                  ),
+                }
+              : m
+          )
+        );
         await queryClient.invalidateQueries({ queryKey: ['support', 'messages'] });
       }
     } catch (err: unknown) {
@@ -616,7 +770,7 @@ export default function Support() {
             {isSysAdmin && (
               <div
                 className={cn(
-                  'flex flex-col border-b md:border-b-0 md:border-r border-border bg-muted/15 h-[calc(100dvh-9.5rem)] min-h-[480px] max-h-[780px] min-w-0',
+                  'flex flex-col border-b md:border-b-0 md:border-r border-border bg-muted/15 h-[calc(100dvh-9.5rem)] md:min-h-[480px] max-h-[780px] min-w-0',
                   mobileShowChat ? 'hidden md:flex' : 'flex'
                 )}
               >
@@ -639,12 +793,14 @@ export default function Support() {
                       value={threadSearch}
                       onChange={(e) => setThreadSearch(e.target.value)}
                       placeholder="Search threads..."
+                      aria-label="Search support threads"
                       className="h-8 w-full rounded-lg border border-border bg-background pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:ring-2 focus:ring-primary/20"
                     />
                     {threadSearch && (
                       <button
                         type="button"
                         onClick={() => setThreadSearch('')}
+                        aria-label="Clear thread search"
                         className="absolute right-2 top-2 text-muted-foreground hover:text-foreground cursor-pointer"
                       >
                         <X className="h-3.5 w-3.5" />
@@ -658,7 +814,11 @@ export default function Support() {
                       <button
                         key={st}
                         type="button"
-                        onClick={() => setThreadStatusFilter(st)}
+                        aria-pressed={threadStatusFilter === st}
+                        onClick={() => {
+                          setThreadStatusFilter(st);
+                          setSelectedThreadId(null);
+                        }}
                         className={cn(
                           'rounded-md py-1 text-[11px] font-semibold capitalize transition-colors cursor-pointer',
                           threadStatusFilter === st
@@ -742,7 +902,7 @@ export default function Support() {
             {/* Main Conversation Pane */}
             <div
               className={cn(
-                'flex flex-col h-[calc(100dvh-9.5rem)] min-h-[480px] max-h-[780px] min-w-0',
+                'flex flex-col h-[calc(100dvh-9.5rem)] md:min-h-[480px] max-h-[780px] min-w-0',
                 isSysAdmin && !mobileShowChat ? 'hidden md:flex' : 'flex'
               )}
             >
@@ -803,6 +963,7 @@ export default function Support() {
                       onClick={() => setShowSharedMedia(true)}
                       className="h-8 gap-1.5 text-xs"
                       title="View shared media, PDF files, and links"
+                      aria-label="View shared media, PDF files, and links"
                     >
                       <FolderOpen className="h-3.5 w-3.5 text-primary" />
                       <span className="hidden sm:inline">Shared Media</span>
@@ -834,6 +995,8 @@ export default function Support() {
                       onClick={() =>
                         statusMutation.mutate(activeThreadStatus === 'resolved' ? 'open' : 'resolved')
                       }
+                      title={activeThreadStatus === 'resolved' ? 'Reopen thread' : 'Mark thread as resolved'}
+                      aria-label={activeThreadStatus === 'resolved' ? 'Reopen thread' : 'Mark thread as resolved'}
                       className="h-8 gap-1.5 text-xs"
                     >
                       {activeThreadStatus === 'resolved' ? (
@@ -860,7 +1023,20 @@ export default function Support() {
                     type="text"
                     value={inChatQuery}
                     onChange={(e) => setInChatQuery(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setShowInChatSearch(false);
+                        setInChatQuery('');
+                      } else if (e.key === 'Enter' && searchMatches.length > 0) {
+                        e.preventDefault();
+                        const delta = e.shiftKey ? -1 : 1;
+                        const nextIdx = (searchMatchIdx + delta + searchMatches.length) % searchMatches.length;
+                        setSearchMatchIdx(nextIdx);
+                        scrollToMessage(searchMatches[nextIdx].id);
+                      }
+                    }}
                     placeholder="Search in chat..."
+                    aria-label="Search messages in this chat"
                     autoFocus
                     className="h-7 flex-1 min-w-0 bg-transparent text-xs text-foreground placeholder:text-muted-foreground outline-none"
                   />
@@ -919,7 +1095,10 @@ export default function Support() {
               )}
 
               {/* Message Feed */}
-              <div className="flex-1 overflow-y-auto px-3.5 sm:px-5 py-4 space-y-3.5 bg-background/50 custom-scrollbar">
+              <div
+                ref={feedRef}
+                className="flex-1 overflow-y-auto px-3.5 sm:px-5 py-4 space-y-3.5 bg-background/50 custom-scrollbar"
+              >
                 {hasMoreOlder && (
                   <div className="flex justify-center pb-1">
                     <Button
@@ -938,6 +1117,14 @@ export default function Support() {
                 {isLoading ? (
                   <div className="flex h-full items-center justify-center">
                     <Loader2 className="h-6 w-6 animate-spin text-primary" />
+                  </div>
+                ) : isError && !data ? (
+                  <div className="flex h-full flex-col items-center justify-center text-center space-y-2.5 px-4">
+                    <AlertTriangle className="h-7 w-7 text-destructive" />
+                    <p className="text-sm font-medium text-foreground">Could not load messages</p>
+                    <Button type="button" size="sm" variant="outline" onClick={() => void refetch()} className="gap-1.5">
+                      <RefreshCw className="h-3.5 w-3.5" /> Retry
+                    </Button>
                   </div>
                 ) : allMessages.length === 0 ? (
                   <div className="flex h-full flex-col items-center justify-center text-center text-muted-foreground space-y-2 px-4">
@@ -963,7 +1150,7 @@ export default function Support() {
                         textareaRef.current?.focus();
                       }}
                       onEdit={handleEditMessage}
-                      onDelete={handleDeleteMessage}
+                      onRequestDelete={(target) => setDeleteTargetMsg(target)}
                       onTranslate={handleTranslateMessage}
                       onToggleTranslationVisibility={handleToggleTranslation}
                       onJumpToMessage={scrollToMessage}
@@ -1016,11 +1203,12 @@ export default function Support() {
                           </span>
                           <button
                             type="button"
-                            onClick={() =>
+                            onClick={() => {
                               setPendingAttachments((prev) =>
                                 prev.filter((item) => item.attachmentId !== att.attachmentId)
-                              )
-                            }
+                              );
+                              void deletePendingSupportAttachment(att.attachmentId);
+                            }}
                             className="text-muted-foreground hover:text-destructive cursor-pointer shrink-0"
                             aria-label={`Remove ${att.fileName}`}
                           >
@@ -1091,8 +1279,8 @@ export default function Support() {
                         variant={isRecording ? 'destructive' : 'ghost'}
                         disabled={isUploading || (isSysAdmin && !activeThreadId)}
                         onClick={() => void handleToggleRecording()}
-                        title={isRecording ? 'Stop recording' : 'Record voice message'}
-                        aria-label={isRecording ? 'Stop recording' : 'Record voice message'}
+                        title={isRecording ? 'Stop and attach recording' : 'Record voice message'}
+                        aria-label={isRecording ? 'Stop and attach recording' : 'Record voice message'}
                         className="rounded-full gap-1.5"
                       >
                         {isRecording ? (
@@ -1104,6 +1292,23 @@ export default function Support() {
                           <Mic className="h-4 w-4" />
                         )}
                       </Button>
+
+                      {isRecording && (
+                        <Button
+                          type="button"
+                          size="icon-sm"
+                          variant="ghost"
+                          onClick={() => {
+                            stopRecording(true);
+                            toast.info('Voice recording discarded.');
+                          }}
+                          title="Discard recording"
+                          aria-label="Discard voice recording"
+                          className="rounded-full text-muted-foreground hover:text-destructive"
+                        >
+                          <X className="h-4 w-4" />
+                        </Button>
+                      )}
                     </div>
 
                     <div className="flex items-center gap-2.5">
@@ -1137,6 +1342,40 @@ export default function Support() {
         threadUserId={activeThreadId}
         threadTitle={activeThreadTitle}
       />
+
+      <AlertDialog
+        open={Boolean(deleteTargetMsg)}
+        onOpenChange={(open) => !isDeletingMsg && !open && setDeleteTargetMsg(null)}
+      >
+        <AlertDialogContent className="bg-card border-border text-foreground">
+          <AlertDialogHeader>
+            <AlertDialogTitle className="text-destructive">Delete this message?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This permanently removes the message content, any attachments, and cached translations from this
+              conversation. This action cannot be undone.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={isDeletingMsg}>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={isDeletingMsg}
+              onClick={(e) => {
+                e.preventDefault();
+                void handleConfirmDeleteMessage();
+              }}
+              className="bg-destructive text-white hover:bg-destructive/90"
+            >
+              {isDeletingMsg ? (
+                <>
+                  <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> Deleting...
+                </>
+              ) : (
+                'Delete Message'
+              )}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

@@ -66,10 +66,44 @@ function normalizeMimeType(file: File): string {
   return '';
 }
 
+async function encodeCanvasBlob(
+  bitmap: ImageBitmap,
+  targetW: number,
+  targetH: number,
+  mime: 'image/webp' | 'image/jpeg',
+  quality: number
+): Promise<Blob | null> {
+  if (typeof OffscreenCanvas !== 'undefined') {
+    const canvas = new OffscreenCanvas(targetW, targetH);
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+    try {
+      return await canvas.convertToBlob({ type: mime, quality });
+    } catch {
+      return null;
+    }
+  }
+  const canvas = document.createElement('canvas');
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  ctx.drawImage(bitmap, 0, 0, targetW, targetH);
+  return await new Promise<Blob | null>((resolve) =>
+    canvas.toBlob((b) => resolve(b), mime, quality)
+  );
+}
+
 async function compressOversizedImage(file: File, maxBytes: number): Promise<File | null> {
   if (typeof createImageBitmap !== 'function') return null;
 
-  const bitmap = await createImageBitmap(file);
+  let bitmap: ImageBitmap;
+  try {
+    bitmap = await createImageBitmap(file, { imageOrientation: 'from-image' });
+  } catch {
+    bitmap = await createImageBitmap(file);
+  }
   try {
     const attempts: Array<{ maxEdge: number; quality: number }> = [
       { maxEdge: 4096, quality: 0.92 },
@@ -82,28 +116,16 @@ async function compressOversizedImage(file: File, maxBytes: number): Promise<Fil
       const targetW = Math.max(1, Math.round(bitmap.width * scale));
       const targetH = Math.max(1, Math.round(bitmap.height * scale));
 
-      let blob: Blob | null = null;
-      if (typeof OffscreenCanvas !== 'undefined') {
-        const canvas = new OffscreenCanvas(targetW, targetH);
-        const ctx = canvas.getContext('2d');
-        if (!ctx) continue;
-        ctx.drawImage(bitmap, 0, 0, targetW, targetH);
-        blob = await canvas.convertToBlob({ type: 'image/webp', quality: attempt.quality });
-      } else {
-        const canvas = document.createElement('canvas');
-        canvas.width = targetW;
-        canvas.height = targetH;
-        const ctx = canvas.getContext('2d');
-        if (!ctx) continue;
-        ctx.drawImage(bitmap, 0, 0, targetW, targetH);
-        blob = await new Promise<Blob | null>((resolve) =>
-          canvas.toBlob((b) => resolve(b), 'image/webp', attempt.quality)
-        );
+      let blob = await encodeCanvasBlob(bitmap, targetW, targetH, 'image/webp', attempt.quality);
+      // Safari / iOS WebKit may silently fall back to uncompressed PNG when image/webp encoding is unsupported
+      if (!blob || blob.type !== 'image/webp') {
+        blob = await encodeCanvasBlob(bitmap, targetW, targetH, 'image/jpeg', attempt.quality);
       }
 
-      if (blob && blob.size <= maxBytes) {
+      if (blob && blob.size <= maxBytes && (blob.type === 'image/webp' || blob.type === 'image/jpeg')) {
         const baseName = file.name.replace(/\.[^.]+$/, '');
-        return new File([blob], `${baseName}.webp`, { type: 'image/webp' });
+        const ext = blob.type === 'image/webp' ? 'webp' : 'jpg';
+        return new File([blob], `${baseName}.${ext}`, { type: blob.type });
       }
     }
     return null;
@@ -118,6 +140,10 @@ async function compressOversizedImage(file: File, maxBytes: number): Promise<Fil
  * for oversized PDFs, GIFs, or audio files, rejects cleanly with an actionable error.
  */
 export async function prepareSupportFile(file: File, maxBytes: number): Promise<PreparedSupportFile> {
+  if (file.size <= 0) {
+    throw new Error(`"${file.name}" is empty (0 bytes) and cannot be uploaded.`);
+  }
+
   const mimeType = normalizeMimeType(file);
   if (!mimeType || !ALLOWED_SUPPORT_MIME_TYPES.has(mimeType)) {
     throw new Error(
@@ -196,7 +222,6 @@ export async function uploadSupportAttachment(
     method: 'PUT',
     headers: {
       'Content-Type': prepared.mimeType,
-      'x-upsert': 'false',
     },
     body: prepared.file,
   });
@@ -215,4 +240,16 @@ export async function uploadSupportAttachment(
     compressed: prepared.compressed,
     originalBytes: prepared.originalBytes,
   };
+}
+
+/**
+ * Best-effort cleanup of an abandoned pending attachment when a user removes a chip
+ * before sending the message.
+ */
+export async function deletePendingSupportAttachment(attachmentId: string): Promise<void> {
+  try {
+    await API.delete(`/support/attachments/${encodeURIComponent(attachmentId)}`);
+  } catch {
+    // Best-effort cleanup; periodic keepalive sweeper also prunes abandoned pending objects
+  }
 }

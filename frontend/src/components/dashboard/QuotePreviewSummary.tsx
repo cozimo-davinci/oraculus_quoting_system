@@ -42,6 +42,11 @@ interface QuotePreviewSummaryProps {
 export function QuotePreviewSummary({ quote }: QuotePreviewSummaryProps) {
   const locationParts = [quote.address, quote.city, quote.province, quote.postal_code].filter(Boolean);
   const optionCount = typeof quote.option_count === 'number' ? quote.option_count : null;
+  const updatedLabel = (quote.updated_at || quote.created_at)
+    ? new Date((quote.updated_at || quote.created_at) as string).toLocaleDateString()
+    : null;
+  const createdLabel = quote.created_at ? new Date(quote.created_at).toLocaleDateString() : null;
+  const showCreatedSeparately = Boolean(createdLabel && updatedLabel && createdLabel !== updatedLabel);
 
   return (
     <div className="space-y-3 text-left">
@@ -91,10 +96,15 @@ export function QuotePreviewSummary({ quote }: QuotePreviewSummaryProps) {
             <span className="truncate">{quote.assigned_to_name}</span>
           </span>
         )}
-        {quote.created_at && (
+        {updatedLabel && (
           <span className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5">
             <Calendar className="h-3 w-3" />
-            Created {new Date(quote.created_at).toLocaleDateString()}
+            Updated {updatedLabel}
+          </span>
+        )}
+        {showCreatedSeparately && (
+          <span className="inline-flex items-center gap-1 rounded-md bg-muted/60 px-2 py-0.5">
+            Created {createdLabel}
           </span>
         )}
       </div>

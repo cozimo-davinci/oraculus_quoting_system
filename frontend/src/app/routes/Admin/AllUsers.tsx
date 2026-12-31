@@ -43,6 +43,7 @@ import { SearchInput } from '@/components/ui/search-input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import {
+    Check,
     Crown,
     Edit2,
     Loader2,
@@ -52,6 +53,7 @@ import {
     Trash2,
     User,
     UserPlus,
+    X,
 } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 
@@ -80,6 +82,7 @@ export default function AllUsers() {
 
     const [users, setUsers] = useState<UserData[]>([]);
     const [loading, setLoading] = useState(true);
+    const [fetchError, setFetchError] = useState<string | null>(null);
     const [searchTerm, setSearchTerm] = useState('');
     const [updatingAccessId, setUpdatingAccessId] = useState<string | null>(null);
 
@@ -88,8 +91,9 @@ export default function AllUsers() {
 
     const [deletingUser, setDeletingUser] = useState<UserData | null>(null);
     const [isDeleteOpen, setIsDeleteOpen] = useState(false);
+    const [isDeletingUser, setIsDeletingUser] = useState(false);
 
-    const { register, handleSubmit, setValue, watch, formState: { errors, isSubmitting } } = useForm<UpdateUserFormValues>({
+    const { register, handleSubmit, setValue, reset, watch, formState: { errors, isSubmitting } } = useForm<UpdateUserFormValues>({
         resolver: zodResolver(updateUserSchema),
     });
 
@@ -97,11 +101,13 @@ export default function AllUsers() {
 
     const fetchUsers = useCallback(async () => {
         setLoading(true);
+        setFetchError(null);
         try {
             const { data } = await API.get('/admin/users/listUsers');
             setUsers(data);
         } catch (error) {
             console.error('Failed to fetch users', error);
+            setFetchError('Failed to load users. Please retry.');
             toast.error('Failed to load users.');
         } finally {
             setLoading(false);
@@ -135,9 +141,11 @@ export default function AllUsers() {
     const handleEditClick = (target: UserData) => {
         if (!canEditTarget(target)) return;
         setEditingUser(target);
-        setValue('email', target.email);
-        setValue('role', target.role);
-        setValue('password', '');
+        reset({
+            email: target.email ?? '',
+            role: target.role,
+            password: '',
+        });
         setIsEditOpen(true);
     };
 
@@ -149,6 +157,7 @@ export default function AllUsers() {
 
     const handleToggleSeries = async (target: UserData, series: ActiveDoorSeries) => {
         if (!isSysAdmin || target.role === 'sysadmin') return;
+        if (updatingAccessId?.startsWith(`${target.id}:`)) return;
         const current = target.allowedSeries || [...ALL_ACTIVE_DOOR_SERIES];
         const hasSeries = current.includes(series);
         const next = hasSeries ? current.filter((s) => s !== series) : [...current, series];
@@ -193,16 +202,20 @@ export default function AllUsers() {
     };
 
     const onDeleteConfirm = async () => {
-        if (!deletingUser) return;
+        if (!deletingUser || isDeletingUser) return;
+        setIsDeletingUser(true);
         try {
             await API.delete(`/admin/users/${deletingUser.id}`);
             toast.success('User deleted successfully.');
             setIsDeleteOpen(false);
+            setDeletingUser(null);
             fetchUsers();
         } catch (err: unknown) {
             console.error('Delete failed', err);
             const axiosErr = err as { response?: { data?: { error?: string } } };
             toast.error(axiosErr.response?.data?.error || 'Could not delete user.');
+        } finally {
+            setIsDeletingUser(false);
         }
     };
 
@@ -223,7 +236,7 @@ export default function AllUsers() {
         }
         return (
             <Badge variant="secondary" className="gap-1">
-                <User className="w-3 h-3" /> User
+                <User className="w-3 h-3" /> Sales Rep
             </Badge>
         );
     };
@@ -249,7 +262,7 @@ export default function AllUsers() {
                 </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center justify-between gap-3 min-w-0 max-w-full">
                 <SearchInput
                     value={searchTerm}
                     onChange={setSearchTerm}
@@ -276,6 +289,17 @@ export default function AllUsers() {
                             <TableRow>
                                 <TableCell colSpan={5} className="h-24 text-center text-muted-foreground">
                                     <Loader2 className="h-6 w-6 animate-spin mx-auto text-primary" />
+                                </TableCell>
+                            </TableRow>
+                        ) : fetchError && users.length === 0 ? (
+                            <TableRow>
+                                <TableCell colSpan={5} className="h-28 text-center">
+                                    <div className="flex flex-col items-center justify-center gap-2">
+                                        <span className="text-sm text-destructive">{fetchError}</span>
+                                        <Button type="button" size="sm" variant="outline" onClick={() => void fetchUsers()}>
+                                            <RefreshCw className="mr-1.5 h-3.5 w-3.5" /> Retry
+                                        </Button>
+                                    </div>
                                 </TableCell>
                             </TableRow>
                         ) : filteredUsers.length === 0 ? (
@@ -309,18 +333,24 @@ export default function AllUsers() {
                                                 {ALL_ACTIVE_DOOR_SERIES.map((series) => {
                                                     const enabled = target.role === 'sysadmin' || allowed.includes(series);
                                                     const busy = updatingAccessId === `${target.id}:${series}`;
+                                                    const userBusy = Boolean(updatingAccessId?.startsWith(`${target.id}:`));
                                                     const canToggle = isSysAdmin && target.role !== 'sysadmin';
 
                                                     if (!canToggle) {
                                                         return (
                                                             <span
                                                                 key={series}
-                                                                className={`inline-flex items-center rounded-md px-2 py-0.5 text-[11px] font-semibold border ${
+                                                                className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold border ${
                                                                     enabled
                                                                         ? 'bg-primary/10 text-primary border-primary/25'
                                                                         : 'bg-muted/50 text-muted-foreground/60 border-border line-through'
                                                                 }`}
                                                             >
+                                                                {enabled ? (
+                                                                    <Check className="h-2.5 w-2.5" aria-hidden="true" />
+                                                                ) : (
+                                                                    <X className="h-2.5 w-2.5" aria-hidden="true" />
+                                                                )}
                                                                 {series}
                                                             </span>
                                                         );
@@ -330,16 +360,23 @@ export default function AllUsers() {
                                                         <button
                                                             key={series}
                                                             type="button"
-                                                            disabled={busy}
-                                                            onClick={() => handleToggleSeries(target, series)}
+                                                            disabled={userBusy}
+                                                            aria-pressed={enabled}
+                                                            onClick={() => void handleToggleSeries(target, series)}
                                                             title={`Click to ${enabled ? 'revoke' : 'grant'} ${series} access`}
-                                                            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold border transition-colors cursor-pointer ${
+                                                            className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 text-[11px] font-semibold border transition-colors cursor-pointer disabled:opacity-60 ${
                                                                 enabled
                                                                     ? 'bg-primary/12 text-primary border-primary/35 hover:bg-primary/20'
                                                                     : 'bg-muted/50 text-muted-foreground border-border hover:bg-accent hover:text-foreground'
                                                             }`}
                                                         >
-                                                            {busy && <Loader2 className="h-2.5 w-2.5 animate-spin" />}
+                                                            {busy ? (
+                                                                <Loader2 className="h-2.5 w-2.5 animate-spin" />
+                                                            ) : enabled ? (
+                                                                <Check className="h-2.5 w-2.5" aria-hidden="true" />
+                                                            ) : (
+                                                                <X className="h-2.5 w-2.5" aria-hidden="true" />
+                                                            )}
                                                             {series}
                                                         </button>
                                                     );
@@ -360,12 +397,16 @@ export default function AllUsers() {
                                                         className="h-8 w-8 text-primary"
                                                         onClick={() => handleEditClick(target)}
                                                         title="Edit user"
+                                                        aria-label={`Edit ${target.email || 'user'}`}
                                                     >
                                                         <Edit2 className="h-4 w-4" />
                                                     </Button>
                                                 ) : (
                                                     <span
-                                                        className="inline-flex h-8 w-8 items-center justify-center text-muted-foreground/50"
+                                                        tabIndex={0}
+                                                        role="img"
+                                                        aria-label="Only SysAdmin can edit Admin or SysAdmin accounts"
+                                                        className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground/60 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                                                         title="Only SysAdmin can edit Admin or SysAdmin accounts"
                                                     >
                                                         <Lock className="h-3.5 w-3.5" />
@@ -378,6 +419,7 @@ export default function AllUsers() {
                                                         className="h-8 w-8 text-destructive hover:bg-destructive/10"
                                                         onClick={() => handleDeleteClick(target)}
                                                         title="Delete user"
+                                                        aria-label={`Delete ${target.email || 'user'}`}
                                                     >
                                                         <Trash2 className="h-4 w-4" />
                                                     </Button>
@@ -413,7 +455,7 @@ export default function AllUsers() {
                                 value={editRoleValue || editingUser?.role}
                                 disabled={!isSysAdmin || editingUser?.id === currentUser?.id}
                             >
-                                <SelectTrigger className="bg-background border-input">
+                                <SelectTrigger id="role" className="bg-background border-input">
                                     <SelectValue placeholder="Select role" />
                                 </SelectTrigger>
                                 <SelectContent className="bg-popover border-border text-popover-foreground">
@@ -452,7 +494,7 @@ export default function AllUsers() {
                 </DialogContent>
             </Dialog>
 
-            <AlertDialog open={isDeleteOpen} onOpenChange={setIsDeleteOpen}>
+            <AlertDialog open={isDeleteOpen} onOpenChange={(open) => !isDeletingUser && setIsDeleteOpen(open)}>
                 <AlertDialogContent className="bg-card border-border text-foreground">
                     <AlertDialogHeader>
                         <AlertDialogTitle className="text-destructive">Are you sure?</AlertDialogTitle>
@@ -463,12 +505,22 @@ export default function AllUsers() {
                         </AlertDialogDescription>
                     </AlertDialogHeader>
                     <AlertDialogFooter>
-                        <AlertDialogCancel>Cancel</AlertDialogCancel>
+                        <AlertDialogCancel disabled={isDeletingUser}>Cancel</AlertDialogCancel>
                         <AlertDialogAction
-                            onClick={onDeleteConfirm}
+                            disabled={isDeletingUser}
+                            onClick={(e) => {
+                                e.preventDefault();
+                                void onDeleteConfirm();
+                            }}
                             className="bg-destructive text-white hover:bg-destructive/90"
                         >
-                            Delete User
+                            {isDeletingUser ? (
+                                <>
+                                    <Loader2 className="mr-1.5 h-4 w-4 animate-spin" /> Deleting...
+                                </>
+                            ) : (
+                                'Delete User'
+                            )}
                         </AlertDialogAction>
                     </AlertDialogFooter>
                 </AlertDialogContent>

@@ -1,6 +1,7 @@
 import {
   createContext,
   useContext,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -80,6 +81,12 @@ function FamilyDrawerRoot({
 
   const isOpen = controlledOpen !== undefined ? controlledOpen : internalOpen
   const setIsOpen = onOpenChange || setInternalOpen
+
+  useEffect(() => {
+    if (!isOpen) {
+      setView(defaultView)
+    }
+  }, [isOpen, defaultView])
 
   const opacityDuration = useMemo(() => {
     const currentHeight = bounds.height

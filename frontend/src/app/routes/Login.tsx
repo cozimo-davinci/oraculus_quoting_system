@@ -11,7 +11,7 @@ import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardContent, CardFooter } from '@/components/ui/card';
 import { Label } from '@/components/ui/label';
-import { Lock, Mail, Loader2, AlertCircle } from 'lucide-react';
+import { Lock, Mail, Loader2, AlertCircle, Eye, EyeOff } from 'lucide-react';
 import { Alert, AlertDescription } from '@/components/ui/alert';
 
 const loginSchema = z.object({
@@ -26,6 +26,7 @@ export default function Login() {
     const { login } = useAuth();
     const [error, setError] = useState<string | null>(null);
     const [loading, setLoading] = useState(false);
+    const [showPassword, setShowPassword] = useState(false);
 
     const { register, handleSubmit, formState: { errors } } = useForm<LoginFormValues>({
         resolver: zodResolver(loginSchema),
@@ -82,12 +83,19 @@ export default function Login() {
                                     <Input
                                         id="email"
                                         type="email"
+                                        autoComplete="email"
+                                        aria-invalid={Boolean(errors.email)}
+                                        aria-describedby={errors.email ? 'login-email-error' : undefined}
                                         placeholder="you@company.com"
                                         className="pl-9 h-11 bg-background border-input text-foreground"
                                         {...register('email')}
                                     />
                                 </div>
-                                {errors.email && <p className="text-xs text-destructive">{errors.email.message}</p>}
+                                {errors.email && (
+                                    <p id="login-email-error" className="text-xs text-destructive">
+                                        {errors.email.message}
+                                    </p>
+                                )}
                             </div>
 
                             <div className="space-y-2">
@@ -96,12 +104,27 @@ export default function Login() {
                                     <Lock className="absolute left-3 top-3.5 h-4 w-4 text-muted-foreground" />
                                     <Input
                                         id="password"
-                                        type="password"
-                                        className="pl-9 h-11 bg-background border-input text-foreground"
+                                        type={showPassword ? 'text' : 'password'}
+                                        autoComplete="current-password"
+                                        aria-invalid={Boolean(errors.password)}
+                                        aria-describedby={errors.password ? 'login-password-error' : undefined}
+                                        className="pl-9 pr-10 h-11 bg-background border-input text-foreground"
                                         {...register('password')}
                                     />
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowPassword((prev) => !prev)}
+                                        aria-label={showPassword ? 'Hide password' : 'Show password'}
+                                        className="absolute right-2.5 top-2.5 flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground hover:text-foreground cursor-pointer"
+                                    >
+                                        {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                                    </button>
                                 </div>
-                                {errors.password && <p className="text-xs text-destructive">{errors.password.message}</p>}
+                                {errors.password && (
+                                    <p id="login-password-error" className="text-xs text-destructive">
+                                        {errors.password.message}
+                                    </p>
+                                )}
                             </div>
 
                             <Button
@@ -109,7 +132,14 @@ export default function Login() {
                                 className="w-full h-11 font-semibold"
                                 disabled={loading}
                             >
-                                {loading ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : 'Sign In'}
+                                {loading ? (
+                                    <>
+                                        <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                                        <span>Signing in...</span>
+                                    </>
+                                ) : (
+                                    'Sign In'
+                                )}
                             </Button>
                         </form>
                     </CardContent>

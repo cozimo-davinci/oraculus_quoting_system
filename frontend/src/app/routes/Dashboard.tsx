@@ -10,6 +10,7 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from '@/components/ui/h
 import {
     Dialog,
     DialogContent,
+    DialogDescription,
     DialogFooter,
     DialogHeader,
     DialogTitle,
@@ -139,14 +140,7 @@ export default function Dashboard() {
     const [sortDir, setSortDir] = useState<SortDir>('desc');
     const [currentPage, setCurrentPage] = useState(1);
     const itemsPerPage = 20;
-    const deleteTimerRef = useRef<number | null>(null);
     const pdfCooldownRef = useRef<Map<string, number>>(new Map());
-
-    useEffect(() => {
-        return () => {
-            if (deleteTimerRef.current !== null) window.clearTimeout(deleteTimerRef.current);
-        };
-    }, []);
 
     const handleSetViewMode = (next: ViewMode) => {
         setViewMode(next);
@@ -253,6 +247,12 @@ export default function Dashboard() {
     const filteredQuotes = quotes;
     const totalPages = Math.max(1, Math.ceil((totalCount || filteredQuotes.length) / itemsPerPage));
 
+    useEffect(() => {
+        if (!quotesQuery.isPlaceholderData && currentPage > totalPages) {
+            setCurrentPage(totalPages);
+        }
+    }, [quotesQuery.isPlaceholderData, currentPage, totalPages]);
+
     const handleViewPdf = (quote: Quote) => {
         const now = Date.now();
         const last = pdfCooldownRef.current.get(quote.id) ?? 0;
@@ -299,19 +299,17 @@ export default function Dashboard() {
         setIsDeleting(quote.id);
         try {
             await API.delete(`/quotes/${quote.id}`);
-            if (deleteTimerRef.current !== null) window.clearTimeout(deleteTimerRef.current);
-            deleteTimerRef.current = window.setTimeout(() => {
-                queryClient.setQueryData<{ quotes: Quote[]; total: number }>(quotesQueryKey, (old) =>
-                    old
-                        ? {
-                              quotes: old.quotes.filter((q) => q.id !== quote.id),
-                              total: Math.max(0, old.total - 1),
-                          }
-                        : old
-                );
-                void queryClient.invalidateQueries({ queryKey: ['quotes', 'list'] });
-                setIsDeleting(null);
-            }, 600);
+            queryClient.setQueryData<{ quotes: Quote[]; total: number }>(quotesQueryKey, (old) =>
+                old
+                    ? {
+                          quotes: old.quotes.filter((q) => q.id !== quote.id),
+                          total: Math.max(0, old.total - 1),
+                      }
+                    : old
+            );
+            void queryClient.invalidateQueries({ queryKey: ['quotes', 'list'] });
+            setDeleteTargetQuote(null);
+            toast.success('Quote deleted.');
         } catch (e: unknown) {
             const axiosErr = e as { response?: { status?: number; data?: { error?: string } } };
             console.error('Error deleting quote:', e);
@@ -320,6 +318,8 @@ export default function Dashboard() {
             } else {
                 toast.error('Failed to delete quote.');
             }
+            throw e;
+        } finally {
             setIsDeleting(null);
         }
     };
@@ -344,7 +344,31 @@ export default function Dashboard() {
         );
     }
 
-    if (!isLoading && quotes.length === 0 && activeFilterCount === 0 && !searchTerm.trim()) {
+    if (quotesQuery.isError && quotes.length === 0) {
+        return (
+            <div className="h-[60vh] flex items-center justify-center">
+                <Empty className="bg-card border border-destructive/30 rounded-2xl p-10 shadow-xs max-w-md">
+                    <EmptyTitle className="text-foreground">Could not load quotes</EmptyTitle>
+                    <EmptyDescription className="text-muted-foreground mb-5">
+                        A network or server error prevented loading your quote list. Please try again.
+                    </EmptyDescription>
+                    <Button type="button" onClick={() => void quotesQuery.refetch()} className="gap-2">
+                        <RefreshCw className="h-4 w-4" /> Retry
+                    </Button>
+                </Empty>
+            </div>
+        );
+    }
+
+    if (
+        !isLoading &&
+        !quotesQuery.isError &&
+        quotes.length === 0 &&
+        activeFilterCount === 0 &&
+        !searchTerm.trim() &&
+        !debouncedSearch.trim() &&
+        currentPage === 1
+    ) {
         return (
             <div className="h-[78vh] flex items-center justify-center">
                 <Empty className="bg-card border border-dashed border-border rounded-2xl p-10 shadow-xs">
@@ -386,6 +410,8 @@ export default function Dashboard() {
                         <button
                             type="button"
                             onClick={() => handleSetViewMode('grid')}
+                            aria-pressed={viewMode === 'grid'}
+                            aria-label="Card Grid View"
                             className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
                                 viewMode === 'grid'
                                     ? 'bg-card text-foreground shadow-xs'
@@ -399,6 +425,8 @@ export default function Dashboard() {
                         <button
                             type="button"
                             onClick={() => handleSetViewMode('list')}
+                            aria-pressed={viewMode === 'list'}
+                            aria-label="Compact List View"
                             className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-semibold transition-all cursor-pointer ${
                                 viewMode === 'list'
                                     ? 'bg-card text-foreground shadow-xs'
@@ -411,7 +439,14 @@ export default function Dashboard() {
                         </button>
                     </div>
 
-                    <Button onClick={fetchQuotes} variant="outline" size="icon" disabled={isLoading} title="Refresh">
+                    <Button
+                        onClick={fetchQuotes}
+                        variant="outline"
+                        size="icon"
+                        disabled={isLoading}
+                        title="Refresh"
+                        aria-label="Refresh quotes"
+                    >
                         <RefreshCw className={`h-4 w-4 ${isLoading ? 'animate-spin' : ''}`} />
                     </Button>
 
@@ -427,8 +462,8 @@ export default function Dashboard() {
             </div>
 
             {/* Unified Search + Inline Filters & Sorting Bar (shared identically across List and Grid views) */}
-            <div className="flex flex-wrap items-center justify-between gap-2.5">
-                <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2.5 min-w-0 max-w-full">
+                <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                     <SearchInput
                         value={searchTerm}
                         onChange={(next) => {
@@ -459,16 +494,25 @@ export default function Dashboard() {
                     </select>
 
                     {/* Inline Updated Date Filter (America/Toronto day) */}
-                    <Input
-                        type="date"
-                        aria-label="Filter by updated date"
-                        value={dateFilter}
-                        onChange={(e) => {
-                            setDateFilter(e.target.value);
-                            setCurrentPage(1);
-                        }}
-                        className="h-9 w-[150px] rounded-xl bg-card border-border text-xs"
-                    />
+                    <div className="inline-flex items-center gap-1.5">
+                        <label
+                            htmlFor="dashboard-updated-date"
+                            className="text-xs text-muted-foreground hidden sm:inline"
+                        >
+                            Updated:
+                        </label>
+                        <Input
+                            id="dashboard-updated-date"
+                            type="date"
+                            aria-label="Filter by updated date"
+                            value={dateFilter}
+                            onChange={(e) => {
+                                setDateFilter(e.target.value);
+                                setCurrentPage(1);
+                            }}
+                            className="h-9 w-[150px] rounded-xl bg-card border-border text-xs"
+                        />
+                    </div>
 
                     {/* Compact Drafts-Only Toggle */}
                     <button
@@ -534,7 +578,16 @@ export default function Dashboard() {
                                 <tr>
                                     <th className="text-left py-3 px-4 font-semibold">Quote / Customer</th>
                                     <th className="text-left py-3 px-3 font-semibold hidden md:table-cell">Assigned</th>
-                                    <th className="text-left py-3 px-3 font-semibold hidden sm:table-cell">
+                                    <th
+                                        className="text-left py-3 px-3 font-semibold hidden sm:table-cell"
+                                        aria-sort={
+                                            sortBy === 'updated_at'
+                                                ? sortDir === 'asc'
+                                                    ? 'ascending'
+                                                    : 'descending'
+                                                : 'none'
+                                        }
+                                    >
                                         <button
                                             type="button"
                                             onClick={() => toggleColumnSort('updated_at')}
@@ -544,7 +597,16 @@ export default function Dashboard() {
                                             {renderSortIcon('updated_at')}
                                         </button>
                                     </th>
-                                    <th className="text-right py-3 px-4 font-semibold">
+                                    <th
+                                        className="text-right py-3 px-4 font-semibold"
+                                        aria-sort={
+                                            sortBy === 'total'
+                                                ? sortDir === 'asc'
+                                                    ? 'ascending'
+                                                    : 'descending'
+                                                : 'none'
+                                        }
+                                    >
                                         <button
                                             type="button"
                                             onClick={() => toggleColumnSort('total')}
@@ -769,7 +831,7 @@ export default function Dashboard() {
                             <Expandable key={quote.id} expandDirection="vertical" expandBehavior="replace">
                                 {() => (
                                     <div className="bg-card border border-border hover:border-primary/50 transition-colors group rounded-2xl w-full relative overflow-hidden flex flex-col shadow-xs">
-                                        <ExpandableTrigger className="w-full text-left outline-none focus-visible:ring-0 cursor-pointer p-4 pb-0">
+                                        <ExpandableTrigger className="w-full text-left outline-none focus-visible:ring-2 focus-visible:ring-ring rounded-t-2xl cursor-pointer p-4 pb-0">
                                             <div className="flex flex-col space-y-3 pb-4 w-full">
                                                 <div className="flex justify-center items-center w-full p-5 rounded-xl bg-muted/60 border border-border/80">
                                                     <div className="w-[72px] sm:w-[88px] flex items-center justify-center transition-transform group-hover:scale-105 duration-300">
@@ -819,7 +881,7 @@ export default function Dashboard() {
 
                                         <ExpandableContent preset="fade">
                                             <div className="border-t border-border pt-4 mt-1 space-y-4 px-5 pb-5">
-                                                {(quote.email || quote.phone || quote.address || quote.postal_code) && (
+                                                {(quote.email || quote.phone || quote.address || quote.city || quote.province || quote.postal_code) && (
                                                     <div className="grid grid-cols-1 gap-2 text-xs bg-muted/40 p-2.5 rounded-xl border border-border/60">
                                                         {quote.email && (
                                                             <div className="flex items-start gap-2.5 text-foreground/85">
@@ -833,12 +895,13 @@ export default function Dashboard() {
                                                                 <span>{quote.phone}</span>
                                                             </div>
                                                         )}
-                                                        {(quote.address || quote.postal_code) && (
+                                                        {(quote.address || quote.city || quote.province || quote.postal_code) && (
                                                             <div className="flex items-start gap-2.5 text-foreground/85">
                                                                 <MapPin className="w-3.5 h-3.5 mt-0.5 text-muted-foreground shrink-0" />
                                                                 <span>
-                                                                    {quote.address}
-                                                                    {quote.postal_code ? ` ${quote.postal_code}` : ''}
+                                                                    {[quote.address, quote.city, quote.province, quote.postal_code]
+                                                                        .filter(Boolean)
+                                                                        .join(', ')}
                                                                 </span>
                                                             </div>
                                                         )}
@@ -886,6 +949,7 @@ export default function Dashboard() {
                                                                     setEditingQuote(quote);
                                                                 }}
                                                                 title="Rename"
+                                                                aria-label="Rename quote"
                                                             >
                                                                 <Edit3 className="w-3.5 h-3.5" />
                                                             </Button>
@@ -897,6 +961,7 @@ export default function Dashboard() {
                                                                     setReassignTargetQuote(quote);
                                                                 }}
                                                                 title="Reassign quote"
+                                                                aria-label="Reassign quote"
                                                             >
                                                                 <UserCheck className="w-3.5 h-3.5" />
                                                             </Button>
@@ -911,6 +976,7 @@ export default function Dashboard() {
                                                             void handleDuplicate(quote);
                                                         }}
                                                         title="Duplicate quote"
+                                                        aria-label="Duplicate quote"
                                                     >
                                                         {duplicatingId === quote.id ? (
                                                             <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -948,9 +1014,12 @@ export default function Dashboard() {
 
             {/* Touch / Keyboard Quick Preview Dialog */}
             <Dialog open={!!previewTargetQuote} onOpenChange={(open) => !open && setPreviewTargetQuote(null)}>
-                <DialogContent className="bg-card border-border text-foreground sm:max-w-md">
+                <DialogContent className="bg-card border-border text-foreground sm:max-w-md max-h-[85vh] overflow-y-auto">
                     <DialogHeader>
                         <DialogTitle>Quote Preview</DialogTitle>
+                        <DialogDescription>
+                            Summary of customer contact details, series, option count, and notes.
+                        </DialogDescription>
                     </DialogHeader>
                     {previewTargetQuote && <QuotePreviewSummary quote={previewTargetQuote} />}
                     {previewTargetQuote && (
@@ -993,6 +1062,7 @@ export default function Dashboard() {
                 onReassigned={() => void fetchQuotes()}
             />
             <DeleteQuoteDrawer
+                key={deleteTargetQuote?.id ?? 'none'}
                 quote={deleteTargetQuote}
                 open={!!deleteTargetQuote}
                 onOpenChange={(open) => !open && setDeleteTargetQuote(null)}

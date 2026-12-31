@@ -1,8 +1,12 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import {
+  SupportAttachmentSignSchema,
+  SupportEditMessageSchema,
   SupportMarkReadSchema,
   SupportMessageSchema,
+  SupportThreadStatusSchema,
+  SupportTranslateSchema,
   normalizeUserRole,
   type UserRole,
 } from '@sliding-doors/shared';
@@ -14,19 +18,211 @@ export const supportRoutes = new Hono<{ Bindings: Env; Variables: AppVariables }
 
 supportRoutes.use('*', requireAuth);
 
-// Short isolate-local email cache for active SysAdmin inbox thread authors
+const SUPPORT_BUCKET = 'support-attachments';
+const DEFAULT_MAX_UPLOAD_BYTES = 10 * 1024 * 1024; // 10 MB safe default on Supabase Free tier; configurable up to 25 MB
+const MAX_HARD_UPLOAD_BYTES = 25 * 1024 * 1024;
+const MAX_ASR_AUDIO_BYTES = 5 * 1024 * 1024; // 5 MB hard cap for Worker Whisper Base64 transcription
+const SIGNED_URL_TTL_SEC = 3600;
 const USER_EMAIL_CACHE_TTL_MS = 5 * 60_000;
 const userEmailCache = new Map<string, { email: string; fetchedAt: number }>();
+
+const UUID_RE = /^[0-9a-f-]{36}$/i;
+const URL_RE = /\bhttps?:\/\/[^\s<>"{}|\\^`[\]]+/gi;
+
+const MIME_TO_KIND: Record<string, { kind: 'image' | 'pdf' | 'audio'; ext: string }> = {
+  'application/pdf': { kind: 'pdf', ext: 'pdf' },
+  'image/jpeg': { kind: 'image', ext: 'jpg' },
+  'image/png': { kind: 'image', ext: 'png' },
+  'image/webp': { kind: 'image', ext: 'webp' },
+  'image/gif': { kind: 'image', ext: 'gif' },
+  'audio/webm': { kind: 'audio', ext: 'webm' },
+  'audio/mp4': { kind: 'audio', ext: 'm4a' },
+  'audio/mpeg': { kind: 'audio', ext: 'mp3' },
+  'audio/ogg': { kind: 'audio', ext: 'ogg' },
+  'audio/wav': { kind: 'audio', ext: 'wav' },
+};
 
 export interface SupportThreadSummary {
   threadUserId: string;
   email: string;
+  fullName: string | null;
   role: UserRole;
+  status: 'open' | 'resolved';
+  resolvedAt: string | null;
   lastMessage: string;
   lastMessageAt: string;
   lastSenderRole: UserRole;
   unreadCount: number;
   messageCount: number;
+}
+
+export interface SupportAttachmentDTO {
+  id: string;
+  messageId: string | null;
+  fileName: string;
+  mimeType: string;
+  kind: 'image' | 'pdf' | 'audio';
+  sizeBytes: number;
+  durationSec: number | null;
+  transcriptText: string | null;
+  detectedLang: string | null;
+  signedUrl: string | null;
+  createdAt: string;
+}
+
+function getMaxSupportUploadBytes(env: Env): number {
+  const parsed = Number(env.SUPPORT_MAX_UPLOAD_BYTES);
+  if (Number.isFinite(parsed) && parsed >= 1024 * 1024 && parsed <= MAX_HARD_UPLOAD_BYTES) {
+    return Math.floor(parsed);
+  }
+  return DEFAULT_MAX_UPLOAD_BYTES;
+}
+
+/**
+ * Extracts validated http(s) links from message text (capped at 10 unique URLs).
+ */
+export function extractSafeLinks(text: string): string[] {
+  if (!text) return [];
+  const matches = text.match(URL_RE) || [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of matches) {
+    const cleaned = raw.replace(/[.,;:!?)]+$/, '');
+    try {
+      const parsed = new URL(cleaned);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') continue;
+      const href = parsed.toString();
+      if (!seen.has(href)) {
+        seen.add(href);
+        out.push(href);
+        if (out.length >= 10) break;
+      }
+    } catch {
+      // ignore malformed URLs
+    }
+  }
+  return out;
+}
+
+function extractFirstName(fullName: string | null, email?: string | null, role?: UserRole): string {
+  const trimmed = fullName?.trim();
+  if (trimmed) {
+    const parts = trimmed.split(/\s+/).filter(Boolean);
+    return parts[0] || trimmed;
+  }
+  if (email) {
+    const local = email.split('@')[0] || '';
+    const token = local.split(/[._-]+/).filter(Boolean)[0];
+    if (token) return token.charAt(0).toUpperCase() + token.slice(1);
+  }
+  return role === 'sysadmin' ? 'SysAdmin' : role === 'admin' ? 'Admin' : 'User';
+}
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  const chunkSize = 0x8000;
+  const chunks: string[] = [];
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    chunks.push(String.fromCharCode(...bytes.subarray(i, i + chunkSize)));
+  }
+  return btoa(chunks.join(''));
+}
+
+async function resolveUserDirectory(
+  env: Env,
+  userIds: string[]
+): Promise<Map<string, { fullName: string | null; email: string; role: UserRole }>> {
+  const uniqueIds = Array.from(new Set(userIds.filter((id) => UUID_RE.test(id))));
+  const out = new Map<string, { fullName: string | null; email: string; role: UserRole }>();
+  if (uniqueIds.length === 0) return out;
+
+  const adminDb = createAdminSupabase(env);
+  const { data: profiles } = await adminDb
+    .from('profiles')
+    .select('id, full_name, role')
+    .in('id', uniqueIds);
+
+  const profileMap = new Map<string, { fullName: string | null; role: UserRole }>();
+  for (const p of profiles || []) {
+    profileMap.set(String(p.id), {
+      fullName: typeof p.full_name === 'string' && p.full_name.trim() ? p.full_name.trim() : null,
+      role: normalizeUserRole(p.role),
+    });
+  }
+
+  const now = Date.now();
+  const missingEmailIds: string[] = [];
+  for (const uid of uniqueIds) {
+    const cached = userEmailCache.get(uid);
+    if (!cached || now - cached.fetchedAt >= USER_EMAIL_CACHE_TTL_MS) {
+      missingEmailIds.push(uid);
+    }
+  }
+
+  if (missingEmailIds.length > 0) {
+    const results = await Promise.all(
+      missingEmailIds.map((uid) => adminDb.auth.admin.getUserById(uid).catch(() => ({ data: null, error: null })))
+    );
+    results.forEach((res, idx) => {
+      const uid = missingEmailIds[idx];
+      const email = res?.data?.user?.email;
+      if (email) {
+        userEmailCache.set(uid, { email, fetchedAt: now });
+      }
+    });
+  }
+
+  for (const uid of uniqueIds) {
+    const prof = profileMap.get(uid);
+    const email = userEmailCache.get(uid)?.email || `${uid.slice(0, 8)}...`;
+    out.set(uid, {
+      fullName: prof?.fullName ?? null,
+      email,
+      role: prof?.role ?? 'user',
+    });
+  }
+  return out;
+}
+
+async function batchSignAttachmentRows(
+  env: Env,
+  rows: Array<Record<string, unknown>>
+): Promise<SupportAttachmentDTO[]> {
+  if (rows.length === 0) return [];
+  const adminDb = createAdminSupabase(env);
+  const paths = rows.map((r) => String(r.storage_path || '')).filter(Boolean);
+  const urlByPath = new Map<string, string>();
+
+  if (paths.length > 0) {
+    const { data: signedList } = await adminDb.storage
+      .from(SUPPORT_BUCKET)
+      .createSignedUrls(paths, SIGNED_URL_TTL_SEC);
+    for (const item of signedList || []) {
+      if (item.path && item.signedUrl) {
+        urlByPath.set(item.path, item.signedUrl);
+      }
+    }
+  }
+
+  return rows.map((r) => {
+    const path = String(r.storage_path || '');
+    return {
+      id: String(r.id),
+      messageId: r.message_id ? String(r.message_id) : null,
+      fileName: String(r.file_name || 'file'),
+      mimeType: String(r.mime_type || 'application/octet-stream'),
+      kind: (r.kind === 'image' || r.kind === 'pdf' || r.kind === 'audio' ? r.kind : 'pdf') as
+        | 'image'
+        | 'pdf'
+        | 'audio',
+      sizeBytes: Number(r.size_bytes || 0),
+      durationSec: r.duration_sec !== null && r.duration_sec !== undefined ? Number(r.duration_sec) : null,
+      transcriptText: typeof r.transcript_text === 'string' ? r.transcript_text : null,
+      detectedLang: typeof r.detected_lang === 'string' ? r.detected_lang : null,
+      signedUrl: urlByPath.get(path) ?? null,
+      createdAt: String(r.created_at || ''),
+    };
+  });
 }
 
 /**
@@ -37,13 +233,13 @@ export function resolveSupportThreadUserId(
   actor: { userId: string; role: UserRole },
   requestedThreadUserId?: string | null
 ): string {
-  if (actor.role === 'sysadmin' && requestedThreadUserId && /^[0-9a-f-]{36}$/i.test(requestedThreadUserId)) {
+  if (actor.role === 'sysadmin' && requestedThreadUserId && UUID_RE.test(requestedThreadUserId)) {
     return requestedThreadUserId;
   }
   return actor.userId;
 }
 
-// GET /api/support/unread-count — polled independently by Sidebar & Profile via React Query
+// GET /api/support/unread-count — polled independently by Sidebar & Support via React Query
 supportRoutes.get('/unread-count', async (c) => {
   const actor = c.get('actor')!;
   try {
@@ -52,6 +248,7 @@ supportRoutes.get('/unread-count', async (c) => {
       .from('support_messages')
       .select('id', { count: 'exact', head: true })
       .is('read_at', null)
+      .is('deleted_at', null)
       .neq('sender_id', actor.userId);
 
     if (actor.role !== 'sysadmin') {
@@ -74,140 +271,258 @@ supportRoutes.get('/unread-count', async (c) => {
   }
 });
 
-// GET /api/support/messages — own thread for user/admin; all threads + selected thread for sysadmin
+// GET /api/support/messages — normalized threads (for SysAdmin) + cursor-paginated thread messages
 supportRoutes.get('/messages', async (c) => {
   const actor = c.get('actor')!;
   const requestedThreadId = c.req.query('threadUserId');
+  const statusFilter = c.req.query('status') || 'all';
+  const threadSearch = (c.req.query('threadSearch') || '').trim().toLowerCase();
+  const beforeCursor = c.req.query('before') || null;
+  const limit = Math.min(100, Math.max(10, Number(c.req.query('limit') || 60)));
 
   try {
     const db = createUserSupabase(c.env, actor.accessToken);
+    let threads: SupportThreadSummary[] | undefined;
+    let activeThreadId: string | null = actor.role === 'sysadmin' ? null : actor.userId;
+    let activeThreadStatus: 'open' | 'resolved' = 'open';
 
-    if (actor.role !== 'sysadmin') {
-      const { data: rows, error } = await db
-        .from('support_messages')
-        .select('id, thread_user_id, sender_id, sender_role, body, read_at, created_at')
-        .eq('thread_user_id', actor.userId)
-        .order('created_at', { ascending: true })
+    if (actor.role === 'sysadmin') {
+      let threadQuery = db
+        .from('support_threads')
+        .select(
+          'thread_user_id, status, resolved_at, last_message_at, last_message_preview, last_sender_id, last_sender_role'
+        )
+        .order('last_message_at', { ascending: false })
         .limit(200);
 
-      if (error) throw error;
-      c.header('Cache-Control', 'no-store');
-      return c.json({
-        threadUserId: actor.userId,
-        messages: rows || [],
-      });
-    }
-
-    // SysAdmin inbox: aggregate all threads across support_messages (visible via RLS is_sysadmin())
-    const { data: allRows, error: allErr } = await db
-      .from('support_messages')
-      .select('id, thread_user_id, sender_id, sender_role, body, read_at, created_at')
-      .order('created_at', { ascending: false })
-      .limit(1000);
-
-    if (allErr) throw allErr;
-
-    const rows = allRows || [];
-    const threadMap = new Map<
-      string,
-      {
-        lastMessage: string;
-        lastMessageAt: string;
-        lastSenderRole: UserRole;
-        unreadCount: number;
-        messageCount: number;
-      }
-    >();
-
-    for (const row of rows) {
-      const tid = String(row.thread_user_id);
-      const isUnreadFromUser = !row.read_at && String(row.sender_id) !== actor.userId;
-      const existing = threadMap.get(tid);
-      if (!existing) {
-        threadMap.set(tid, {
-          lastMessage: String(row.body || ''),
-          lastMessageAt: String(row.created_at),
-          lastSenderRole: normalizeUserRole(row.sender_role),
-          unreadCount: isUnreadFromUser ? 1 : 0,
-          messageCount: 1,
-        });
-      } else {
-        existing.messageCount += 1;
-        if (isUnreadFromUser) existing.unreadCount += 1;
-      }
-    }
-
-    // Resolve emails & roles ONLY for the thread user IDs actually present (never scan all users)
-    const threadIds = Array.from(threadMap.keys());
-    const roleMap = new Map<string, UserRole>();
-    const emailMap = new Map<string, string>();
-
-    if (threadIds.length > 0) {
-      const adminDb = createAdminSupabase(c.env);
-      const { data: profiles } = await adminDb
-        .from('profiles')
-        .select('id, role')
-        .in('id', threadIds);
-      for (const p of profiles || []) {
-        roleMap.set(String(p.id), normalizeUserRole(p.role));
+      if (statusFilter === 'open' || statusFilter === 'resolved') {
+        threadQuery = threadQuery.eq('status', statusFilter);
       }
 
-      const now = Date.now();
-      const missingIds: string[] = [];
-      for (const tid of threadIds) {
-        const cached = userEmailCache.get(tid);
-        if (cached && now - cached.fetchedAt < USER_EMAIL_CACHE_TTL_MS) {
-          emailMap.set(tid, cached.email);
-        } else {
-          missingIds.push(tid);
+      const { data: threadRows, error: threadErr } = await threadQuery;
+      if (threadErr) throw threadErr;
+
+      const tRows = (threadRows || []) as Array<Record<string, unknown>>;
+      const threadIds = tRows.map((t) => String(t.thread_user_id));
+
+      // Compute unread counts per thread cleanly using partial unread index
+      const unreadMap = new Map<string, number>();
+      if (threadIds.length > 0) {
+        const { data: unreadRows } = await db
+          .from('support_messages')
+          .select('thread_user_id')
+          .in('thread_user_id', threadIds)
+          .is('read_at', null)
+          .is('deleted_at', null)
+          .neq('sender_id', actor.userId);
+        for (const u of unreadRows || []) {
+          const tid = String(u.thread_user_id);
+          unreadMap.set(tid, (unreadMap.get(tid) ?? 0) + 1);
         }
       }
 
-      if (missingIds.length > 0) {
-        const results = await Promise.all(
-          missingIds.map((tid) => adminDb.auth.admin.getUserById(tid).catch(() => ({ data: null, error: null })))
+      const directory = await resolveUserDirectory(c.env, threadIds);
+
+      let mappedThreads: SupportThreadSummary[] = tRows.map((t) => {
+        const tid = String(t.thread_user_id);
+        const dir = directory.get(tid);
+        return {
+          threadUserId: tid,
+          email: dir?.email || `${tid.slice(0, 8)}...`,
+          fullName: dir?.fullName ?? null,
+          role: dir?.role ?? 'user',
+          status: t.status === 'resolved' ? 'resolved' : 'open',
+          resolvedAt: t.resolved_at ? String(t.resolved_at) : null,
+          lastMessage: String(t.last_message_preview || ''),
+          lastMessageAt: String(t.last_message_at),
+          lastSenderRole: normalizeUserRole(t.last_sender_role),
+          unreadCount: unreadMap.get(tid) ?? 0,
+          messageCount: 0,
+        };
+      });
+
+      if (threadSearch) {
+        mappedThreads = mappedThreads.filter(
+          (t) =>
+            t.email.toLowerCase().includes(threadSearch) ||
+            (t.fullName && t.fullName.toLowerCase().includes(threadSearch)) ||
+            t.lastMessage.toLowerCase().includes(threadSearch)
         );
-        results.forEach((res, idx) => {
-          const tid = missingIds[idx];
-          const email = res?.data?.user?.email;
-          if (email) {
-            emailMap.set(tid, email);
-            userEmailCache.set(tid, { email, fetchedAt: now });
-          }
-        });
       }
+
+      threads = mappedThreads;
+      activeThreadId =
+        requestedThreadId && UUID_RE.test(requestedThreadId)
+          ? requestedThreadId
+          : mappedThreads[0]?.threadUserId || null;
+
+      if (activeThreadId) {
+        const matched = mappedThreads.find((t) => t.threadUserId === activeThreadId);
+        if (matched) {
+          activeThreadStatus = matched.status;
+        } else {
+          const { data: st } = await db
+            .from('support_threads')
+            .select('status')
+            .eq('thread_user_id', activeThreadId)
+            .maybeSingle();
+          if (st?.status === 'resolved') activeThreadStatus = 'resolved';
+        }
+      }
+    } else {
+      const { data: ownThread } = await db
+        .from('support_threads')
+        .select('status')
+        .eq('thread_user_id', actor.userId)
+        .maybeSingle();
+      if (ownThread?.status === 'resolved') activeThreadStatus = 'resolved';
     }
 
-    const threads: SupportThreadSummary[] = Array.from(threadMap.entries())
-      .map(([tid, info]) => ({
-        threadUserId: tid,
-        email: emailMap.get(tid) || `${tid.slice(0, 8)}...`,
-        role: roleMap.get(tid) ?? 'user',
-        ...info,
-      }))
-      .sort((a, b) => new Date(b.lastMessageAt).getTime() - new Date(a.lastMessageAt).getTime());
+    let rawMessages: Array<Record<string, unknown>> = [];
+    let hasMore = false;
 
-    const activeThreadId =
-      requestedThreadId && /^[0-9a-f-]{36}$/i.test(requestedThreadId)
-        ? requestedThreadId
-        : threads[0]?.threadUserId || null;
-
-    let messages: Array<Record<string, unknown>> = [];
     if (activeThreadId) {
-      const { data: threadMsgs, error: threadErr } = await db
+      let msgQuery = db
         .from('support_messages')
-        .select('id, thread_user_id, sender_id, sender_role, body, read_at, created_at')
+        .select(
+          'id, thread_user_id, sender_id, sender_role, body, read_at, created_at, reply_to_id, edited_at, deleted_at, extracted_links, has_media, transcript_text'
+        )
         .eq('thread_user_id', activeThreadId)
-        .order('created_at', { ascending: true })
-        .limit(200);
-      if (threadErr) throw threadErr;
-      messages = (threadMsgs || []) as Array<Record<string, unknown>>;
+        .order('created_at', { ascending: false })
+        .limit(limit + 1);
+
+      if (beforeCursor) {
+        msgQuery = msgQuery.lt('created_at', beforeCursor);
+      }
+
+      const { data: fetchedMsgs, error: msgErr } = await msgQuery;
+      if (msgErr) throw msgErr;
+
+      const list = (fetchedMsgs || []) as Array<Record<string, unknown>>;
+      if (list.length > limit) {
+        hasMore = true;
+        list.pop();
+      }
+      rawMessages = list.reverse();
     }
+
+    // Batch resolve sender names, quoted reply snippets, and signed attachments
+    const messageIds = rawMessages.map((m) => String(m.id));
+    const replyIds = Array.from(
+      new Set(rawMessages.map((m) => (m.reply_to_id ? String(m.reply_to_id) : '')).filter(Boolean))
+    );
+    const senderIds = rawMessages.map((m) => String(m.sender_id));
+
+    const [senderDir, attachmentRes, replyRes] = await Promise.all([
+      resolveUserDirectory(c.env, senderIds),
+      messageIds.length > 0
+        ? db
+            .from('support_attachments')
+            .select(
+              'id, message_id, storage_path, file_name, mime_type, kind, size_bytes, duration_sec, transcript_text, detected_lang, created_at'
+            )
+            .in('message_id', messageIds)
+            .eq('status', 'attached')
+        : Promise.resolve({ data: [], error: null }),
+      replyIds.length > 0
+        ? db
+            .from('support_messages')
+            .select('id, sender_id, sender_role, body, deleted_at, has_media')
+            .in('id', replyIds)
+        : Promise.resolve({ data: [], error: null }),
+    ]);
+
+    const replySenderIds = ((replyRes.data || []) as Array<Record<string, unknown>>).map((r) =>
+      String(r.sender_id || '')
+    );
+    const missingReplySenders = replySenderIds.filter((id) => UUID_RE.test(id) && !senderDir.has(id));
+    if (missingReplySenders.length > 0) {
+      const extraDir = await resolveUserDirectory(c.env, missingReplySenders);
+      for (const [k, v] of extraDir.entries()) senderDir.set(k, v);
+    }
+
+    // Disambiguate duplicate first names in this thread
+    const firstNameCounts = new Map<string, number>();
+    for (const [, info] of senderDir.entries()) {
+      const fn = extractFirstName(info.fullName, info.email, info.role).toLowerCase();
+      firstNameCounts.set(fn, (firstNameCounts.get(fn) ?? 0) + 1);
+    }
+    const formatDisplayFirstName = (uid: string, role: UserRole): string => {
+      const info = senderDir.get(uid);
+      const base = extractFirstName(info?.fullName ?? null, info?.email ?? null, role);
+      if ((firstNameCounts.get(base.toLowerCase()) ?? 0) > 1 && info?.fullName) {
+        const parts = info.fullName.trim().split(/\s+/);
+        if (parts.length >= 2 && parts[1][0]) {
+          return `${base} ${parts[1][0].toUpperCase()}.`;
+        }
+      }
+      return base;
+    };
+
+    const signedAttachments = await batchSignAttachmentRows(
+      c.env,
+      (attachmentRes.data || []) as Array<Record<string, unknown>>
+    );
+    const attachmentsByMessage = new Map<string, SupportAttachmentDTO[]>();
+    for (const att of signedAttachments) {
+      if (!att.messageId) continue;
+      const arr = attachmentsByMessage.get(att.messageId) || [];
+      arr.push(att);
+      attachmentsByMessage.set(att.messageId, arr);
+    }
+
+    const replyMap = new Map<
+      string,
+      { id: string; senderName: string; body: string; deleted: boolean; hasMedia: boolean }
+    >();
+    for (const r of (replyRes.data || []) as Array<Record<string, unknown>>) {
+      const rid = String(r.id);
+      const deleted = Boolean(r.deleted_at);
+      replyMap.set(rid, {
+        id: rid,
+        senderName: formatDisplayFirstName(String(r.sender_id), normalizeUserRole(r.sender_role)),
+        body: deleted ? '' : String(r.body || ''),
+        deleted,
+        hasMedia: Boolean(r.has_media),
+      });
+    }
+
+    const messages = rawMessages.map((m) => {
+      const mid = String(m.id);
+      const sid = String(m.sender_id);
+      const role = normalizeUserRole(m.sender_role);
+      const deleted = Boolean(m.deleted_at);
+      const replyToId = m.reply_to_id ? String(m.reply_to_id) : null;
+      return {
+        id: mid,
+        thread_user_id: String(m.thread_user_id),
+        sender_id: sid,
+        sender_role: role,
+        sender_name: formatDisplayFirstName(sid, role),
+        body: deleted ? '' : String(m.body || ''),
+        read_at: m.read_at ? String(m.read_at) : null,
+        created_at: String(m.created_at),
+        edited_at: m.edited_at ? String(m.edited_at) : null,
+        deleted_at: m.deleted_at ? String(m.deleted_at) : null,
+        reply_to_id: replyToId,
+        reply_to: replyToId ? replyMap.get(replyToId) ?? null : null,
+        extracted_links: deleted ? [] : Array.isArray(m.extracted_links) ? m.extracted_links : [],
+        has_media: deleted ? false : Boolean(m.has_media),
+        attachments: deleted ? [] : attachmentsByMessage.get(mid) || [],
+      };
+    });
+
+    const nextCursor = hasMore && messages.length > 0 ? messages[0].created_at : null;
 
     c.header('Cache-Control', 'no-store');
     return c.json({
       threadUserId: activeThreadId,
-      threads,
+      threadStatus: activeThreadStatus,
+      maxUploadBytes: getMaxSupportUploadBytes(c.env),
+      maxAsrAudioBytes: MAX_ASR_AUDIO_BYTES,
+      hasMore,
+      nextCursor,
+      ...(threads !== undefined ? { threads } : {}),
       messages,
     });
   } catch (err) {
@@ -221,7 +536,93 @@ supportRoutes.get('/messages', async (c) => {
   }
 });
 
-// POST /api/support/messages — server-derived sender_id & sender_role; users locked to own thread
+// POST /api/support/attachments/sign — issues short-lived direct-to-Storage signed upload URL (0 bytes through Worker)
+supportRoutes.post('/attachments/sign', async (c) => {
+  const actor = c.get('actor')!;
+  const requestId = c.get('requestId');
+  try {
+    const parsed = SupportAttachmentSignSchema.parse(await c.req.json());
+    const maxBytes = getMaxSupportUploadBytes(c.env);
+    if (parsed.sizeBytes > maxBytes) {
+      return c.json(
+        {
+          error: `File exceeds the ${Math.round(maxBytes / (1024 * 1024))} MB upload limit.`,
+          maxUploadBytes: maxBytes,
+        },
+        413
+      );
+    }
+
+    const mimeInfo = MIME_TO_KIND[parsed.mimeType];
+    if (!mimeInfo) {
+      return c.json({ error: 'Unsupported file type.' }, 400);
+    }
+
+    if (actor.role === 'sysadmin' && !parsed.threadUserId) {
+      return c.json({ error: 'SysAdmin must specify threadUserId when uploading an attachment.' }, 400);
+    }
+
+    const threadUserId = resolveSupportThreadUserId(actor, parsed.threadUserId);
+    const attachmentId = crypto.randomUUID();
+    const storagePath = `${threadUserId}/${attachmentId}.${mimeInfo.ext}`;
+
+    const adminDb = createAdminSupabase(c.env);
+    const { error: insertErr } = await adminDb.from('support_attachments').insert({
+      id: attachmentId,
+      thread_user_id: threadUserId,
+      uploader_id: actor.userId,
+      storage_path: storagePath,
+      file_name: parsed.fileName.replace(/[/\\]/g, '_').slice(0, 200),
+      mime_type: parsed.mimeType,
+      kind: mimeInfo.kind,
+      size_bytes: parsed.sizeBytes,
+      duration_sec: parsed.durationSec ?? null,
+      status: 'pending',
+    });
+    if (insertErr) throw insertErr;
+
+    const { data: signedData, error: signErr } = await adminDb.storage
+      .from(SUPPORT_BUCKET)
+      .createSignedUploadUrl(storagePath);
+
+    if (signErr || !signedData?.signedUrl) {
+      await adminDb.from('support_attachments').delete().eq('id', attachmentId);
+      throw signErr || new Error('Failed to create signed upload URL');
+    }
+
+    logJson('info', {
+      requestId,
+      event: 'support_upload_signed',
+      actorUserId: actor.userId,
+      threadUserId,
+      uploadId: attachmentId,
+      mimeType: parsed.mimeType,
+      kind: mimeInfo.kind,
+      declaredBytes: parsed.sizeBytes,
+    });
+
+    return c.json({
+      attachmentId,
+      storagePath,
+      signedUrl: signedData.signedUrl,
+      token: signedData.token,
+      maxUploadBytes: maxBytes,
+    });
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      return c.json({ error: 'Invalid upload request', issues: err.issues }, 400);
+    }
+    logJson('error', {
+      requestId,
+      event: 'support_upload_sign_error',
+      actorUserId: actor.userId,
+      message: (err as Error).message,
+    });
+    return c.json({ error: 'Failed to prepare attachment upload' }, 500);
+  }
+});
+
+// POST /api/support/messages — sends message with optional reply_to_id and verified direct-uploaded attachments
 supportRoutes.post('/messages', async (c) => {
   const actor = c.get('actor')!;
   const requestId = c.get('requestId');
@@ -234,30 +635,113 @@ supportRoutes.post('/messages', async (c) => {
 
     const threadUserId = resolveSupportThreadUserId(actor, parsed.threadUserId);
     const db = createUserSupabase(c.env, actor.accessToken);
+    const adminDb = createAdminSupabase(c.env);
 
-    const { data, error } = await db
+    const attachmentIds = parsed.attachmentIds || [];
+    const verifiedAttachments: Array<Record<string, unknown>> = [];
+    const maxBytes = getMaxSupportUploadBytes(c.env);
+
+    if (attachmentIds.length > 0) {
+      const { data: pendingRows, error: attErr } = await adminDb
+        .from('support_attachments')
+        .select('id, thread_user_id, uploader_id, storage_path, file_name, mime_type, kind, size_bytes, status')
+        .in('id', attachmentIds)
+        .eq('thread_user_id', threadUserId)
+        .eq('uploader_id', actor.userId)
+        .eq('status', 'pending');
+
+      if (attErr) throw attErr;
+      if (!pendingRows || pendingRows.length !== attachmentIds.length) {
+        return c.json({ error: 'One or more attachments are invalid or expired.' }, 400);
+      }
+
+      // Verify each object actually exists in Storage with authoritative size <= limit
+      const folderListing = await adminDb.storage.from(SUPPORT_BUCKET).list(threadUserId, { limit: 200 });
+      const fileMetaByName = new Map<string, { size: number; mimetype?: string }>();
+      for (const obj of folderListing.data || []) {
+        const meta = obj.metadata as { size?: number; mimetype?: string } | null;
+        fileMetaByName.set(obj.name, {
+          size: Number(meta?.size || 0),
+          mimetype: meta?.mimetype,
+        });
+      }
+
+      for (const row of pendingRows) {
+        const sp = String(row.storage_path || '');
+        const baseName = sp.split('/').pop() || '';
+        const objMeta = fileMetaByName.get(baseName);
+        if (!objMeta || objMeta.size <= 0) {
+          return c.json({ error: `Attachment "${row.file_name}" has not finished uploading.` }, 400);
+        }
+        if (objMeta.size > maxBytes) {
+          await adminDb.storage.from(SUPPORT_BUCKET).remove([sp]);
+          await adminDb.from('support_attachments').update({ status: 'deleted' }).eq('id', row.id);
+          return c.json({ error: `Attachment "${row.file_name}" exceeds size limit.` }, 413);
+        }
+        verifiedAttachments.push({ ...row, actualSize: objMeta.size });
+      }
+    }
+
+    // Verify reply_to_id belongs to the same thread if provided
+    let replyToId: string | null = null;
+    if (parsed.replyToId) {
+      const { data: targetMsg } = await db
+        .from('support_messages')
+        .select('id')
+        .eq('id', parsed.replyToId)
+        .eq('thread_user_id', threadUserId)
+        .maybeSingle();
+      if (targetMsg?.id) replyToId = String(targetMsg.id);
+    }
+
+    const extractedLinks = extractSafeLinks(parsed.body);
+    const hasMedia = verifiedAttachments.length > 0;
+
+    const { data: inserted, error: insertErr } = await db
       .from('support_messages')
       .insert({
         thread_user_id: threadUserId,
         sender_id: actor.userId,
         sender_role: actor.role,
         body: parsed.body,
+        reply_to_id: replyToId,
+        extracted_links: extractedLinks,
+        has_media: hasMedia,
       })
-      .select('id, thread_user_id, sender_id, sender_role, body, read_at, created_at')
+      .select(
+        'id, thread_user_id, sender_id, sender_role, body, read_at, created_at, reply_to_id, edited_at, deleted_at, extracted_links, has_media'
+      )
       .single();
 
-    if (error) throw error;
+    if (insertErr) throw insertErr;
+
+    if (verifiedAttachments.length > 0) {
+      await Promise.all(
+        verifiedAttachments.map((att) =>
+          adminDb
+            .from('support_attachments')
+            .update({
+              message_id: inserted.id,
+              status: 'attached',
+              size_bytes: Number(att.actualSize || att.size_bytes),
+            })
+            .eq('id', att.id)
+        )
+      );
+    }
 
     logJson('info', {
       requestId,
-      event: 'support_message_sent',
+      event: 'support_message_committed',
       actorUserId: actor.userId,
       actorRole: actor.role,
       threadUserId,
-      messageId: data.id,
+      messageId: inserted.id,
+      attachmentCount: verifiedAttachments.length,
+      actualBytes: verifiedAttachments.reduce((s, a) => s + Number(a.actualSize || 0), 0),
     });
 
-    return c.json({ message: data }, 201);
+    return c.json({ message: inserted }, 201);
   } catch (err) {
     if (err instanceof z.ZodError) {
       return c.json({ error: 'Invalid message payload', issues: err.issues }, 400);
@@ -269,6 +753,496 @@ supportRoutes.post('/messages', async (c) => {
       message: (err as Error).message,
     });
     return c.json({ error: 'Failed to send support message' }, 500);
+  }
+});
+
+// PATCH /api/support/messages/:id — sender-only edit via SECURITY DEFINER RPC
+supportRoutes.patch('/messages/:id', async (c) => {
+  const actor = c.get('actor')!;
+  const requestId = c.get('requestId');
+  const messageId = c.req.param('id');
+  if (!UUID_RE.test(messageId)) {
+    return c.json({ error: 'Invalid message ID' }, 400);
+  }
+  try {
+    const parsed = SupportEditMessageSchema.parse(await c.req.json());
+    const links = extractSafeLinks(parsed.body);
+    const db = createUserSupabase(c.env, actor.accessToken);
+    const { data, error } = await db.rpc('edit_support_message', {
+      p_message_id: messageId,
+      p_body: parsed.body,
+      p_links: links,
+    });
+    if (error) {
+      const code = (error as { code?: string }).code;
+      if (code === '42501') {
+        logJson('warn', { requestId, event: 'support_edit_forbidden', actorUserId: actor.userId, messageId });
+        return c.json({ error: 'Only the original sender can edit this message.' }, 403);
+      }
+      if (code === 'P0002') return c.json({ error: 'Message not found.' }, 404);
+      throw error;
+    }
+
+    logJson('info', {
+      requestId,
+      event: 'support_message_edited',
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      messageId,
+    });
+    return c.json({ message: data });
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      return c.json({ error: 'Invalid edit payload', issues: err.issues }, 400);
+    }
+    logJson('error', {
+      requestId,
+      event: 'support_edit_message_error',
+      actorUserId: actor.userId,
+      messageId,
+      message: (err as Error).message,
+    });
+    return c.json({ error: 'Failed to edit message' }, 500);
+  }
+});
+
+// DELETE /api/support/messages/:id — sender or SysAdmin soft-delete via SECURITY DEFINER RPC
+supportRoutes.delete('/messages/:id', async (c) => {
+  const actor = c.get('actor')!;
+  const requestId = c.get('requestId');
+  const messageId = c.req.param('id');
+  if (!UUID_RE.test(messageId)) {
+    return c.json({ error: 'Invalid message ID' }, 400);
+  }
+  try {
+    const db = createUserSupabase(c.env, actor.accessToken);
+    const { data, error } = await db.rpc('delete_support_message', {
+      p_message_id: messageId,
+    });
+    if (error) {
+      const code = (error as { code?: string }).code;
+      if (code === '42501') {
+        logJson('warn', { requestId, event: 'support_delete_forbidden', actorUserId: actor.userId, messageId });
+        return c.json({ error: 'You cannot delete this message.' }, 403);
+      }
+      if (code === 'P0002') return c.json({ error: 'Message not found.' }, 404);
+      throw error;
+    }
+
+    logJson('info', {
+      requestId,
+      event: 'support_message_deleted',
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      messageId,
+    });
+    return c.json({ success: true, message: data });
+  } catch (err) {
+    logJson('error', {
+      requestId,
+      event: 'support_delete_message_error',
+      actorUserId: actor.userId,
+      messageId,
+      message: (err as Error).message,
+    });
+    return c.json({ error: 'Failed to delete message' }, 500);
+  }
+});
+
+// PATCH /api/support/threads/:threadUserId/status — SysAdmin open/resolved transition via RPC
+supportRoutes.patch('/threads/:threadUserId/status', async (c) => {
+  const actor = c.get('actor')!;
+  const requestId = c.get('requestId');
+  const threadUserId = c.req.param('threadUserId');
+  if (!UUID_RE.test(threadUserId)) {
+    return c.json({ error: 'Invalid thread user ID' }, 400);
+  }
+  try {
+    const parsed = SupportThreadStatusSchema.parse(await c.req.json());
+    const db = createUserSupabase(c.env, actor.accessToken);
+    const { data, error } = await db.rpc('set_support_thread_status', {
+      p_thread_user_id: threadUserId,
+      p_status: parsed.status,
+    });
+    if (error) {
+      const code = (error as { code?: string }).code;
+      if (code === '42501') return c.json({ error: 'Only SysAdmin can change thread status.' }, 403);
+      if (code === 'P0002') return c.json({ error: 'Thread not found.' }, 404);
+      throw error;
+    }
+
+    logJson('info', {
+      requestId,
+      event: 'support_thread_status_changed',
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      threadUserId,
+      nextStatus: parsed.status,
+    });
+    return c.json({ thread: data });
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      return c.json({ error: 'Invalid status payload', issues: err.issues }, 400);
+    }
+    logJson('error', {
+      requestId,
+      event: 'support_thread_status_error',
+      actorUserId: actor.userId,
+      threadUserId,
+      message: (err as Error).message,
+    });
+    return c.json({ error: 'Failed to update thread status' }, 500);
+  }
+});
+
+// GET /api/support/threads/:threadUserId/search?q=... — server-side FTS + substring fallback
+supportRoutes.get('/threads/:threadUserId/search', async (c) => {
+  const actor = c.get('actor')!;
+  const rawThreadId = c.req.param('threadUserId');
+  const threadUserId = resolveSupportThreadUserId(actor, rawThreadId);
+  const q = (c.req.query('q') || '').trim();
+  if (!q) {
+    return c.json({ matches: [] });
+  }
+  try {
+    const db = createUserSupabase(c.env, actor.accessToken);
+    const safePattern = q.replace(/[%_*(),."\\]/g, '');
+
+    let matches: Array<Record<string, unknown>> = [];
+    const { data: ftsRows, error: ftsErr } = await db
+      .from('support_messages')
+      .select('id, sender_id, sender_role, body, transcript_text, created_at')
+      .eq('thread_user_id', threadUserId)
+      .is('deleted_at', null)
+      .textSearch('search_vector', q, { type: 'plain', config: 'simple' })
+      .order('created_at', { ascending: false })
+      .limit(50);
+
+    if (!ftsErr && ftsRows && ftsRows.length > 0) {
+      matches = ftsRows as Array<Record<string, unknown>>;
+    } else if (safePattern.length > 0) {
+      const { data: likeRows, error: likeErr } = await db
+        .from('support_messages')
+        .select('id, sender_id, sender_role, body, transcript_text, created_at')
+        .eq('thread_user_id', threadUserId)
+        .is('deleted_at', null)
+        .or(`body.ilike.%${safePattern}%,transcript_text.ilike.%${safePattern}%`)
+        .order('created_at', { ascending: false })
+        .limit(50);
+      if (likeErr) throw likeErr;
+      matches = (likeRows || []) as Array<Record<string, unknown>>;
+    }
+
+    return c.json({ matches });
+  } catch (err) {
+    logJson('error', {
+      requestId: c.get('requestId'),
+      event: 'support_search_error',
+      actorUserId: actor.userId,
+      threadUserId,
+      message: (err as Error).message,
+    });
+    return c.json({ error: 'Failed to search messages' }, 500);
+  }
+});
+
+// GET /api/support/threads/:threadUserId/media — categorized Media, Files, and Links for thread header modal
+supportRoutes.get('/threads/:threadUserId/media', async (c) => {
+  const actor = c.get('actor')!;
+  const rawThreadId = c.req.param('threadUserId');
+  const threadUserId = resolveSupportThreadUserId(actor, rawThreadId);
+  try {
+    const db = createUserSupabase(c.env, actor.accessToken);
+    const [attRes, linkRes] = await Promise.all([
+      db
+        .from('support_attachments')
+        .select(
+          'id, message_id, storage_path, file_name, mime_type, kind, size_bytes, duration_sec, transcript_text, detected_lang, created_at'
+        )
+        .eq('thread_user_id', threadUserId)
+        .eq('status', 'attached')
+        .order('created_at', { ascending: false })
+        .limit(100),
+      db
+        .from('support_messages')
+        .select('id, body, extracted_links, created_at')
+        .eq('thread_user_id', threadUserId)
+        .is('deleted_at', null)
+        .gt('extracted_links', '{}')
+        .order('created_at', { ascending: false })
+        .limit(100),
+    ]);
+
+    if (attRes.error) throw attRes.error;
+    if (linkRes.error) throw linkRes.error;
+
+    const signed = await batchSignAttachmentRows(
+      c.env,
+      (attRes.data || []) as Array<Record<string, unknown>>
+    );
+
+    const media = signed.filter((a) => a.kind === 'image' || a.kind === 'audio');
+    const files = signed.filter((a) => a.kind === 'pdf');
+
+    const links: Array<{ url: string; messageId: string; snippet: string; createdAt: string }> = [];
+    for (const row of (linkRes.data || []) as Array<Record<string, unknown>>) {
+      const urls = Array.isArray(row.extracted_links) ? (row.extracted_links as string[]) : [];
+      for (const url of urls) {
+        links.push({
+          url,
+          messageId: String(row.id),
+          snippet: String(row.body || '').slice(0, 120),
+          createdAt: String(row.created_at || ''),
+        });
+      }
+    }
+
+    c.header('Cache-Control', 'no-store');
+    return c.json({ media, files, links });
+  } catch (err) {
+    logJson('error', {
+      requestId: c.get('requestId'),
+      event: 'support_media_list_error',
+      actorUserId: actor.userId,
+      threadUserId,
+      message: (err as Error).message,
+    });
+    return c.json({ error: 'Failed to load shared media and links' }, 500);
+  }
+});
+
+// POST /api/support/messages/:id/translate — once-only Whisper ASR + cached 75+ lang Workers AI translation
+supportRoutes.post('/messages/:id/translate', async (c) => {
+  const actor = c.get('actor')!;
+  const requestId = c.get('requestId');
+  const messageId = c.req.param('id');
+  const startedAt = Date.now();
+
+  if (!UUID_RE.test(messageId)) {
+    return c.json({ error: 'Invalid message ID' }, 400);
+  }
+  if (!c.env.AI) {
+    return c.json({ error: 'Workers AI binding is not configured' }, 503);
+  }
+
+  try {
+    const parsed = SupportTranslateSchema.parse(await c.req.json());
+    const targetLang = parsed.targetLang.trim();
+    const targetLabel = parsed.targetLangName?.trim() || targetLang;
+
+    const db = createUserSupabase(c.env, actor.accessToken);
+    const adminDb = createAdminSupabase(c.env);
+
+    // RLS guarantees caller is allowed to view this message
+    const { data: msg, error: msgErr } = await db
+      .from('support_messages')
+      .select('id, thread_user_id, body, deleted_at, edited_at, created_at, transcript_text')
+      .eq('id', messageId)
+      .maybeSingle();
+
+    if (msgErr) throw msgErr;
+    if (!msg || msg.deleted_at) {
+      return c.json({ error: 'Message not found' }, 404);
+    }
+
+    const sourceVersion = String(msg.edited_at || msg.created_at);
+
+    // 1. Check translation cache first
+    const { data: cached } = await db
+      .from('support_message_translations')
+      .select('translated_text, detected_lang, source_transcript, model_id')
+      .eq('message_id', messageId)
+      .eq('target_lang', targetLang)
+      .eq('source_version', sourceVersion)
+      .maybeSingle();
+
+    if (cached) {
+      logJson('info', {
+        requestId,
+        event: 'support_translation_complete',
+        actorUserId: actor.userId,
+        messageId,
+        targetLang,
+        cacheHit: true,
+        totalDurationMs: Date.now() - startedAt,
+      });
+      return c.json({
+        translatedText: cached.translated_text,
+        detectedLang: cached.detected_lang,
+        sourceTranscript: cached.source_transcript,
+        targetLang,
+        cacheHit: true,
+      });
+    }
+
+    // 2. Check if message has an audio attachment requiring once-only Whisper ASR
+    const { data: audioRows } = await db
+      .from('support_attachments')
+      .select('id, storage_path, size_bytes, transcript_text, detected_lang')
+      .eq('message_id', messageId)
+      .eq('kind', 'audio')
+      .eq('status', 'attached')
+      .limit(1);
+
+    const audioAtt = audioRows?.[0] as
+      | {
+          id: string;
+          storage_path: string;
+          size_bytes: number;
+          transcript_text: string | null;
+          detected_lang: string | null;
+        }
+      | undefined;
+
+    let transcriptText = (msg.transcript_text as string | null) || audioAtt?.transcript_text || null;
+    let detectedLang = audioAtt?.detected_lang || null;
+    let storageDownloadMs = 0;
+    let asrMs = 0;
+    const modality: 'text' | 'audio' = audioAtt ? 'audio' : 'text';
+
+    if (audioAtt && !transcriptText) {
+      if (Number(audioAtt.size_bytes) > MAX_ASR_AUDIO_BYTES) {
+        logJson('warn', {
+          requestId,
+          event: 'support_audio_too_large_for_asr',
+          actorUserId: actor.userId,
+          messageId,
+          attachmentId: audioAtt.id,
+          audioBytes: Number(audioAtt.size_bytes),
+        });
+        return c.json(
+          {
+            error: 'Audio exceeds the 5 MB limit for automatic transcription and translation.',
+          },
+          422
+        );
+      }
+
+      const dlStart = Date.now();
+      const { data: blob, error: dlErr } = await adminDb.storage
+        .from(SUPPORT_BUCKET)
+        .download(audioAtt.storage_path);
+      storageDownloadMs = Date.now() - dlStart;
+      if (dlErr || !blob) {
+        throw dlErr || new Error('Failed to download audio attachment for transcription');
+      }
+
+      const buf = await blob.arrayBuffer();
+      if (buf.byteLength > MAX_ASR_AUDIO_BYTES) {
+        return c.json({ error: 'Audio exceeds the 5 MB transcription cap.' }, 422);
+      }
+
+      const asrStart = Date.now();
+      const base64Audio = arrayBufferToBase64(buf);
+      const asrResult = await c.env.AI.run('@cf/openai/whisper-large-v3-turbo', {
+        audio: base64Audio,
+      });
+      asrMs = Date.now() - asrStart;
+
+      transcriptText = typeof asrResult?.text === 'string' ? asrResult.text.trim() : '';
+      const info = asrResult?.transcription_info as { language?: string } | undefined;
+      detectedLang = typeof info?.language === 'string' ? info.language : null;
+
+      if (transcriptText) {
+        await Promise.all([
+          adminDb
+            .from('support_attachments')
+            .update({ transcript_text: transcriptText, detected_lang: detectedLang })
+            .eq('id', audioAtt.id),
+          adminDb
+            .from('support_messages')
+            .update({ transcript_text: transcriptText })
+            .eq('id', messageId),
+        ]);
+      }
+    }
+
+    const textParts = [String(msg.body || '').trim(), transcriptText?.trim() || ''].filter(Boolean);
+    const sourceText = textParts.join('\n\n').slice(0, 4000);
+    if (!sourceText) {
+      return c.json({ error: 'This message has no translatable text or speech.' }, 400);
+    }
+
+    // 3. Translate via fast non-reasoning Workers AI model (avoids <think> token overhead)
+    const translateModel = c.env.WORKERS_AI_FALLBACK_MODEL || '@cf/meta/llama-3.3-70b-instruct-fp8-fast';
+    const trStart = Date.now();
+    const aiResp = await c.env.AI.run(translateModel, {
+      messages: [
+        {
+          role: 'system',
+          content: `You are a precise translator. Translate the user's message accurately into ${targetLabel} (ISO code: ${targetLang}). Preserve numbers, measurements, URLs, product names (Capri, Amalfi, Oraculus, CCWD), and formatting. Return ONLY the translated text with no quotes, preamble, or commentary.`,
+        },
+        { role: 'user', content: sourceText },
+      ],
+      max_tokens: 1500,
+      temperature: 0.1,
+    });
+    const translateMs = Date.now() - trStart;
+
+    const rawOutput =
+      typeof aiResp?.response === 'string'
+        ? aiResp.response.trim()
+        : Array.isArray((aiResp as { choices?: Array<{ message?: { content?: string } }> })?.choices)
+          ? String(
+              (aiResp as { choices: Array<{ message?: { content?: string } }> }).choices[0]?.message?.content || ''
+            ).trim()
+          : '';
+
+    if (!rawOutput) {
+      throw new Error('Translation model returned an empty response');
+    }
+
+    await adminDb.from('support_message_translations').upsert(
+      {
+        message_id: messageId,
+        target_lang: targetLang,
+        source_version: sourceVersion,
+        detected_lang: detectedLang,
+        source_transcript: transcriptText,
+        translated_text: rawOutput,
+        model_id: translateModel,
+      },
+      { onConflict: 'message_id,target_lang,source_version' }
+    );
+
+    logJson('info', {
+      requestId,
+      event: 'support_translation_complete',
+      actorUserId: actor.userId,
+      messageId,
+      attachmentId: audioAtt?.id,
+      modality,
+      sourceLang: detectedLang,
+      targetLang,
+      modelId: translateModel,
+      cacheHit: false,
+      audioBytes: audioAtt?.size_bytes ?? 0,
+      storageDownloadMs,
+      asrMs,
+      translateMs,
+      totalDurationMs: Date.now() - startedAt,
+    });
+
+    return c.json({
+      translatedText: rawOutput,
+      detectedLang,
+      sourceTranscript: transcriptText,
+      targetLang,
+      cacheHit: false,
+    });
+  } catch (err) {
+    if (err instanceof z.ZodError) {
+      return c.json({ error: 'Invalid translation request', issues: err.issues }, 400);
+    }
+    logJson('error', {
+      requestId,
+      event: 'support_translation_error',
+      actorUserId: actor.userId,
+      messageId,
+      totalDurationMs: Date.now() - startedAt,
+      message: (err as Error).message,
+    });
+    return c.json({ error: 'Failed to translate message' }, 500);
   }
 });
 
@@ -288,6 +1262,7 @@ supportRoutes.post('/messages/read', async (c) => {
       .eq('thread_user_id', threadUserId)
       .neq('sender_id', actor.userId)
       .is('read_at', null)
+      .is('deleted_at', null)
       .select('id');
 
     if (error) throw error;

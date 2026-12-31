@@ -4,8 +4,10 @@ import { cn } from '@/lib/utils';
 
 interface VoiceNoteProps {
   messageId: string;
+  /** Optional direct signed URL (e.g. Support Chat Storage). Falls back to `/api/ai/voice/:messageId`. */
+  audioSrc?: string | null;
   durationSec?: number | null;
-  transcript: string;
+  transcript?: string | null;
   className?: string;
 }
 
@@ -22,7 +24,7 @@ function formatSec(sec: number): string {
  * VioraUI-inspired Voice Note player streaming authenticated audio from
  * GET /api/ai/voice/:messageId with an inline Transcript toggle.
  */
-export function VoiceNote({ messageId, durationSec, transcript, className }: VoiceNoteProps) {
+export function VoiceNote({ messageId, audioSrc, durationSec, transcript, className }: VoiceNoteProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
@@ -48,7 +50,7 @@ export function VoiceNote({ messageId, durationSec, transcript, className }: Voi
       return;
     }
 
-    let url = audioUrl;
+    let url = audioSrc || audioUrl;
     if (!url) {
       setIsLoading(true);
       try {
@@ -138,24 +140,26 @@ export function VoiceNote({ messageId, durationSec, transcript, className }: Voi
           {isPlaying ? formatSec(currentTime) : formatSec(resolvedDuration)}
         </span>
 
-        <button
-          type="button"
-          onClick={() => setShowTranscript((v) => !v)}
-          className={cn(
-            'inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold border transition-colors cursor-pointer shrink-0',
-            showTranscript
-              ? 'bg-primary/15 border-primary/40 text-primary'
-              : 'bg-card border-border text-muted-foreground hover:text-foreground'
-          )}
-        >
-          <FileText className="w-3 h-3" />
-          Transcript
-        </button>
+        {transcript && (
+          <button
+            type="button"
+            onClick={() => setShowTranscript((v) => !v)}
+            className={cn(
+              'inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-semibold border transition-colors cursor-pointer shrink-0',
+              showTranscript
+                ? 'bg-primary/15 border-primary/40 text-primary'
+                : 'bg-card border-border text-muted-foreground hover:text-foreground'
+            )}
+          >
+            <FileText className="w-3 h-3" />
+            Transcript
+          </button>
+        )}
       </div>
 
       {error && <p className="text-[11px] text-destructive px-1">{error}</p>}
 
-      {showTranscript && (
+      {showTranscript && transcript && (
         <div className="rounded-xl bg-background/60 border border-border/70 px-3 py-2 text-xs text-foreground/90 leading-relaxed whitespace-pre-wrap">
           {transcript}
         </div>

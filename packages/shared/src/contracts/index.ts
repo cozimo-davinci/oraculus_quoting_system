@@ -417,9 +417,48 @@ export const UpdateUserAccessSchema = z.object({
   allowedSeries: z.array(ActiveDoorSeriesEnum).min(1, 'At least one product series must be enabled'),
 });
 
-export const SupportMessageSchema = z.object({
+export const SupportMessageSchema = z
+  .object({
+    body: z.string().trim().max(4000, 'Message cannot exceed 4,000 characters').default(''),
+    threadUserId: z.string().uuid().optional(),
+    replyToId: z.string().uuid().nullable().optional(),
+    attachmentIds: z.array(z.string().uuid()).max(5, 'At most 5 attachments per message').optional(),
+  })
+  .refine(
+    (data) => data.body.length > 0 || (Array.isArray(data.attachmentIds) && data.attachmentIds.length > 0),
+    { message: 'Message cannot be empty' }
+  );
+
+export const SupportEditMessageSchema = z.object({
   body: z.string().trim().min(1, 'Message cannot be empty').max(4000, 'Message cannot exceed 4,000 characters'),
+});
+
+export const SupportThreadStatusSchema = z.object({
+  status: z.enum(['open', 'resolved']),
+});
+
+export const SupportAttachmentSignSchema = z.object({
   threadUserId: z.string().uuid().optional(),
+  fileName: z.string().trim().min(1).max(200),
+  mimeType: z.enum([
+    'application/pdf',
+    'image/jpeg',
+    'image/png',
+    'image/webp',
+    'image/gif',
+    'audio/webm',
+    'audio/mp4',
+    'audio/mpeg',
+    'audio/ogg',
+    'audio/wav',
+  ]),
+  sizeBytes: z.coerce.number().int().positive().max(26_214_400),
+  durationSec: z.coerce.number().min(0).max(3600).nullable().optional(),
+});
+
+export const SupportTranslateSchema = z.object({
+  targetLang: z.string().trim().min(2).max(16),
+  targetLangName: z.string().trim().min(2).max(60).optional(),
 });
 
 export const SupportMarkReadSchema = z.object({

@@ -1,15 +1,29 @@
-import { useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useDebounce } from 'use-debounce';
 import {
   ArrowLeft,
-  CheckCheck,
+  ArrowUp,
+  CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Crown,
+  FileText,
+  FolderOpen,
+  Image as ImageIcon,
   Inbox,
   Loader2,
   MessageSquare,
-  Send,
+  Mic,
+  Paperclip,
+  Reply,
+  RotateCcw,
+  Search,
   Shield,
+  Square,
   User as UserIcon,
+  Volume2,
+  X,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import type { UserRole } from '@sliding-doors/shared';
@@ -17,23 +31,28 @@ import API from '@/services/api';
 import { useAuth } from '@/context/AuthContext';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Textarea } from '@/components/ui/textarea';
+import { LetterLimit } from '@/components/ui/viora/letter-limit';
+import {
+  SupportMessageBubble,
+  type MessageTranslationState,
+  type SupportMessageItem,
+} from '@/components/support/SupportMessageBubble';
+import { SupportSharedMediaDialog } from '@/components/support/SupportSharedMediaDialog';
+import {
+  formatBytes,
+  uploadSupportAttachment,
+  type UploadedSupportAttachment,
+} from '@/lib/supportUpload';
+import { getDefaultPreferredLanguage } from '@/constants/languages';
 import { cn } from '@/lib/utils';
-
-interface SupportMessage {
-  id: string;
-  thread_user_id: string;
-  sender_id: string;
-  sender_role: UserRole;
-  body: string;
-  read_at: string | null;
-  created_at: string;
-}
 
 interface SupportThreadSummary {
   threadUserId: string;
   email: string;
+  fullName: string | null;
   role: UserRole;
+  status: 'open' | 'resolved';
+  resolvedAt: string | null;
   lastMessage: string;
   lastMessageAt: string;
   lastSenderRole: UserRole;
@@ -43,8 +62,37 @@ interface SupportThreadSummary {
 
 interface SupportMessagesResponse {
   threadUserId: string | null;
+  threadStatus: 'open' | 'resolved';
+  maxUploadBytes: number;
+  maxAsrAudioBytes: number;
+  hasMore: boolean;
+  nextCursor: string | null;
   threads?: SupportThreadSummary[];
-  messages: SupportMessage[];
+  messages: SupportMessageItem[];
+}
+
+function getInitials(fullName: string | null | undefined, email: string): string {
+  const src = fullName?.trim();
+  if (src) {
+    const parts = src.split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+    return src.slice(0, 2).toUpperCase();
+  }
+  const local = email.split('@')[0] || 'U';
+  return local.slice(0, 2).toUpperCase();
+}
+
+function formatThreadTime(iso: string): string {
+  const date = new Date(iso);
+  const now = new Date();
+  const sameDay =
+    date.getFullYear() === now.getFullYear() &&
+    date.getMonth() === now.getMonth() &&
+    date.getDate() === now.getDate();
+  if (sameDay) {
+    return date.toLocaleTimeString(undefined, { hour: 'numeric', minute: '2-digit' });
+  }
+  return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
 }
 
 function RoleBadge({ role }: { role: UserRole }) {
@@ -74,15 +122,64 @@ export default function Support() {
   const queryClient = useQueryClient();
   const isSysAdmin = user?.role === 'sysadmin';
 
+  // Thread inbox filters (SysAdmin)
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [threadStatusFilter, setThreadStatusFilter] = useState<'all' | 'open' | 'resolved'>('all');
+  const [threadSearch, setThreadSearch] = useState('');
+  const [debouncedThreadSearch] = useDebounce(threadSearch, 250);
   const [mobileShowChat, setMobileShowChat] = useState(false);
+
+  // Composer state
   const [draftBody, setDraftBody] = useState('');
+  const [replyTo, setReplyTo] = useState<SupportMessageItem | null>(null);
+  const [pendingAttachments, setPendingAttachments] = useState<UploadedSupportAttachment[]>([]);
+  const [isUploading, setIsUploading] = useState(false);
+
+  // Voice recording state
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordingSec, setRecordingSec] = useState(0);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordChunksRef = useRef<Blob[]>([]);
+  const recordStartRef = useRef<number>(0);
+  const recordTimerRef = useRef<number | null>(null);
+
+  // Pagination (older messages loaded via cursor)
+  const [olderMessages, setOlderMessages] = useState<SupportMessageItem[]>([]);
+  const [olderCursor, setOlderCursor] = useState<string | null>(null);
+  const [hasMoreOlder, setHasMoreOlder] = useState(false);
+  const [isLoadingOlder, setIsLoadingOlder] = useState(false);
+
+  // In-chat search & Shared Media modal
+  const [showInChatSearch, setShowInChatSearch] = useState(false);
+  const [inChatQuery, setInChatQuery] = useState('');
+  const [debouncedInChatQuery] = useDebounce(inChatQuery, 250);
+  const [searchMatchIdx, setSearchMatchIdx] = useState(0);
+  const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
+  const [showSharedMedia, setShowSharedMedia] = useState(false);
+
+  // Translations map (ephemeral UI toggle + server cached)
+  const [translations, setTranslations] = useState<Record<string, MessageTranslationState>>({});
+  const [translatingId, setTranslatingId] = useState<string | null>(null);
+  const preferredLang = getDefaultPreferredLanguage();
+
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const lastThreadRef = useRef<string | null>(null);
 
   const { data, isLoading, isFetching } = useQuery<SupportMessagesResponse>({
-    queryKey: ['support', 'messages', isSysAdmin ? selectedThreadId : 'own'],
+    queryKey: [
+      'support',
+      'messages',
+      isSysAdmin ? selectedThreadId : 'own',
+      isSysAdmin ? threadStatusFilter : 'all',
+      isSysAdmin ? debouncedThreadSearch.trim() : '',
+    ],
     queryFn: async () => {
-      const params = isSysAdmin && selectedThreadId ? { threadUserId: selectedThreadId } : undefined;
+      const params: Record<string, string> = {};
+      if (isSysAdmin && selectedThreadId) params.threadUserId = selectedThreadId;
+      if (isSysAdmin && threadStatusFilter !== 'all') params.status = threadStatusFilter;
+      if (isSysAdmin && debouncedThreadSearch.trim()) params.threadSearch = debouncedThreadSearch.trim();
       const { data: res } = await API.get('/support/messages', { params });
       return res as SupportMessagesResponse;
     },
@@ -92,8 +189,83 @@ export default function Support() {
   });
 
   const activeThreadId = isSysAdmin ? selectedThreadId || data?.threadUserId || null : user?.id || null;
+  const activeThreadStatus = data?.threadStatus ?? 'open';
+  const maxUploadBytes = data?.maxUploadBytes ?? 10 * 1024 * 1024;
   const threads = data?.threads || [];
-  const messages = data?.messages || [];
+  const latestMessages = data?.messages || [];
+
+  // Reset older pagination / composer thread-scoped state when switching threads
+  useEffect(() => {
+    if (lastThreadRef.current !== activeThreadId) {
+      lastThreadRef.current = activeThreadId;
+      setOlderMessages([]);
+      setOlderCursor(data?.nextCursor ?? null);
+      setHasMoreOlder(Boolean(data?.hasMore));
+      setReplyTo(null);
+      setPendingAttachments([]);
+      setInChatQuery('');
+      setShowInChatSearch(false);
+    }
+  }, [activeThreadId, data?.hasMore, data?.nextCursor]);
+
+  useEffect(() => {
+    if (olderMessages.length === 0) {
+      setOlderCursor(data?.nextCursor ?? null);
+      setHasMoreOlder(Boolean(data?.hasMore));
+    }
+  }, [data?.hasMore, data?.nextCursor, olderMessages.length]);
+
+  // Merge older paginated messages + latest poll window cleanly (deduped by id)
+  const allMessages: SupportMessageItem[] = (() => {
+    if (olderMessages.length === 0) return latestMessages;
+    const seen = new Set(latestMessages.map((m) => m.id));
+    return [...olderMessages.filter((m) => !seen.has(m.id)), ...latestMessages];
+  })();
+
+  // Auto-resize composer textarea (Dalibor style)
+  useEffect(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 150)}px`;
+  }, [draftBody]);
+
+  // Server-side in-chat FTS search
+  const searchQuery = useQuery<{ matches: Array<{ id: string; body: string; created_at: string }> }>({
+    queryKey: ['support', 'search', activeThreadId, debouncedInChatQuery.trim()],
+    queryFn: async () => {
+      const { data: res } = await API.get(
+        `/support/threads/${encodeURIComponent(activeThreadId!)}/search`,
+        { params: { q: debouncedInChatQuery.trim() } }
+      );
+      return res;
+    },
+    enabled: showInChatSearch && Boolean(activeThreadId) && debouncedInChatQuery.trim().length > 0,
+    staleTime: 10_000,
+  });
+
+  const searchMatches = searchQuery.data?.matches || [];
+  const firstSearchMatchId = searchMatches[0]?.id ?? null;
+
+  const scrollToMessage = useCallback((messageId: string) => {
+    setHighlightedMsgId(messageId);
+    const el = document.getElementById(`support-msg-${messageId}`);
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } else {
+      toast.info('That message is older — click "Load older messages" above to scroll to it.');
+    }
+    window.setTimeout(() => {
+      setHighlightedMsgId((cur) => (cur === messageId ? null : cur));
+    }, 2200);
+  }, []);
+
+  useEffect(() => {
+    setSearchMatchIdx(0);
+    if (firstSearchMatchId) {
+      scrollToMessage(firstSearchMatchId);
+    }
+  }, [firstSearchMatchId, debouncedInChatQuery, scrollToMessage]);
 
   const markReadMutation = useMutation({
     mutationFn: async (threadUserId: string) => {
@@ -106,7 +278,7 @@ export default function Support() {
   });
 
   const hasUnreadIncoming = Boolean(
-    user && activeThreadId && messages.some((m) => m.sender_id !== user.id && !m.read_at)
+    user && activeThreadId && latestMessages.some((m) => m.sender_id !== user.id && !m.read_at && !m.deleted_at)
   );
 
   useEffect(() => {
@@ -122,28 +294,209 @@ export default function Support() {
   }, [hasUnreadIncoming, activeThreadId]);
 
   useEffect(() => {
-    messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages.length, activeThreadId]);
+    if (!showInChatSearch && olderMessages.length === 0) {
+      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+    }
+  }, [latestMessages.length, activeThreadId, showInChatSearch, olderMessages.length]);
+
+  useEffect(() => {
+    return () => {
+      if (recordTimerRef.current !== null) window.clearInterval(recordTimerRef.current);
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        mediaRecorderRef.current.stop();
+      }
+    };
+  }, []);
+
+  const handleLoadOlder = async () => {
+    if (!activeThreadId || !olderCursor || isLoadingOlder) return;
+    setIsLoadingOlder(true);
+    try {
+      const { data: res } = await API.get('/support/messages', {
+        params: { threadUserId: activeThreadId, before: olderCursor, limit: 50 },
+      });
+      const olderBatch = (res?.messages || []) as SupportMessageItem[];
+      setOlderMessages((prev) => [...olderBatch, ...prev]);
+      setOlderCursor(res?.nextCursor ?? null);
+      setHasMoreOlder(Boolean(res?.hasMore));
+    } catch {
+      toast.error('Failed to load older messages.');
+    } finally {
+      setIsLoadingOlder(false);
+    }
+  };
 
   const sendMutation = useMutation({
-    mutationFn: async (payload: { body: string; threadUserId?: string }) => {
+    mutationFn: async (payload: {
+      body: string;
+      threadUserId?: string;
+      replyToId?: string | null;
+      attachmentIds?: string[];
+    }) => {
       const { data: res } = await API.post('/support/messages', payload);
       return res;
     },
     onSuccess: () => {
       setDraftBody('');
+      setReplyTo(null);
+      setPendingAttachments([]);
       queryClient.invalidateQueries({ queryKey: ['support', 'messages'] });
       queryClient.invalidateQueries({ queryKey: ['support', 'unread-count'] });
+      queryClient.invalidateQueries({ queryKey: ['support', 'media', activeThreadId] });
     },
     onError: (err: unknown) => {
-      const axiosErr = err as { response?: { data?: { error?: string } } };
-      toast.error(axiosErr.response?.data?.error || 'Failed to send message.');
+      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error;
+      toast.error(msg || 'Failed to send message.');
     },
   });
 
+  const statusMutation = useMutation({
+    mutationFn: async (nextStatus: 'open' | 'resolved') => {
+      await API.patch(`/support/threads/${encodeURIComponent(activeThreadId!)}/status`, {
+        status: nextStatus,
+      });
+      return nextStatus;
+    },
+    onSuccess: (nextStatus) => {
+      toast.success(nextStatus === 'resolved' ? 'Thread marked as resolved.' : 'Thread reopened.');
+      queryClient.invalidateQueries({ queryKey: ['support', 'messages'] });
+    },
+    onError: (err: unknown) => {
+      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error;
+      toast.error(msg || 'Failed to update thread status.');
+    },
+  });
+
+  const handleFilesSelected = async (files: FileList | null) => {
+    if (!files || files.length === 0 || isUploading) return;
+    if (isSysAdmin && !activeThreadId) {
+      toast.error('Select a user thread before attaching files.');
+      return;
+    }
+    const remainingSlots = Math.max(0, 5 - pendingAttachments.length);
+    if (remainingSlots === 0) {
+      toast.error('Maximum 5 attachments per message.');
+      return;
+    }
+
+    setIsUploading(true);
+    try {
+      const selected = Array.from(files).slice(0, remainingSlots);
+      for (const file of selected) {
+        try {
+          const uploaded = await uploadSupportAttachment(file, {
+            maxBytes: maxUploadBytes,
+            threadUserId: isSysAdmin && activeThreadId ? activeThreadId : undefined,
+          });
+          setPendingAttachments((prev) => [...prev, uploaded]);
+          if (uploaded.compressed && uploaded.originalBytes) {
+            toast.info(
+              `Optimized "${file.name}" from ${formatBytes(uploaded.originalBytes)} to ${formatBytes(uploaded.sizeBytes)}.`
+            );
+          }
+        } catch (err) {
+          toast.error(err instanceof Error ? err.message : `Failed to upload ${file.name}.`);
+        }
+      }
+    } finally {
+      setIsUploading(false);
+      if (fileInputRef.current) fileInputRef.current.value = '';
+    }
+  };
+
+  const handleToggleRecording = async () => {
+    if (isRecording) {
+      mediaRecorderRef.current?.stop();
+      setIsRecording(false);
+      if (recordTimerRef.current !== null) {
+        window.clearInterval(recordTimerRef.current);
+        recordTimerRef.current = null;
+      }
+      return;
+    }
+
+    if (isSysAdmin && !activeThreadId) {
+      toast.error('Select a user thread before recording a voice note.');
+      return;
+    }
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      toast.error('Microphone recording is not supported in this browser.');
+      return;
+    }
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const preferredMime = MediaRecorder.isTypeSupported('audio/webm;codecs=opus')
+        ? 'audio/webm;codecs=opus'
+        : MediaRecorder.isTypeSupported('audio/mp4')
+          ? 'audio/mp4'
+          : 'audio/webm';
+
+      const recorder = new MediaRecorder(stream, {
+        mimeType: preferredMime,
+        audioBitsPerSecond: 48_000,
+      });
+      recordChunksRef.current = [];
+      recordStartRef.current = Date.now();
+      setRecordingSec(0);
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) recordChunksRef.current.push(ev.data);
+      };
+
+      recorder.onstop = () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const durationSec = Math.max(1, Math.round((Date.now() - recordStartRef.current) / 1000));
+        const baseMime = preferredMime.split(';')[0];
+        const ext = baseMime === 'audio/mp4' ? 'm4a' : 'webm';
+        const blob = new Blob(recordChunksRef.current, { type: baseMime });
+        if (blob.size < 500) return;
+
+        const audioFile = new File([blob], `voice-note-${Date.now()}.${ext}`, { type: baseMime });
+        setIsUploading(true);
+        void uploadSupportAttachment(audioFile, {
+          maxBytes: maxUploadBytes,
+          threadUserId: isSysAdmin && activeThreadId ? activeThreadId : undefined,
+          durationSec,
+        })
+          .then((uploaded) => {
+            setPendingAttachments((prev) => [...prev, uploaded]);
+            toast.success('Voice note ready to send.');
+          })
+          .catch((err) => {
+            toast.error(err instanceof Error ? err.message : 'Failed to upload voice note.');
+          })
+          .finally(() => setIsUploading(false));
+      };
+
+      mediaRecorderRef.current = recorder;
+      recorder.start();
+      setIsRecording(true);
+      recordTimerRef.current = window.setInterval(() => {
+        setRecordingSec((s) => {
+          if (s >= 299) {
+            recorder.stop();
+            setIsRecording(false);
+            if (recordTimerRef.current !== null) {
+              window.clearInterval(recordTimerRef.current);
+              recordTimerRef.current = null;
+            }
+            toast.info('Voice recording reached the 5-minute limit.');
+            return 300;
+          }
+          return s + 1;
+        });
+      }, 1000);
+    } catch {
+      toast.error('Microphone access denied or unavailable.');
+    }
+  };
+
   const handleSend = () => {
     const trimmed = draftBody.trim();
-    if (!trimmed || sendMutation.isPending) return;
+    if ((!trimmed && pendingAttachments.length === 0) || sendMutation.isPending || isUploading || isRecording) {
+      return;
+    }
     if (isSysAdmin && !activeThreadId) {
       toast.error('Select a user thread to reply.');
       return;
@@ -151,65 +504,189 @@ export default function Support() {
     sendMutation.mutate({
       body: trimmed,
       ...(isSysAdmin && activeThreadId ? { threadUserId: activeThreadId } : {}),
+      ...(replyTo ? { replyToId: replyTo.id } : {}),
+      ...(pendingAttachments.length > 0
+        ? { attachmentIds: pendingAttachments.map((a) => a.attachmentId) }
+        : {}),
+    });
+  };
+
+  const handleEditMessage = async (messageId: string, body: string) => {
+    try {
+      await API.patch(`/support/messages/${encodeURIComponent(messageId)}`, { body });
+      toast.success('Message updated.');
+      setTranslations((prev) => {
+        const next = { ...prev };
+        delete next[messageId];
+        return next;
+      });
+      await queryClient.invalidateQueries({ queryKey: ['support', 'messages'] });
+    } catch (err: unknown) {
+      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error;
+      toast.error(msg || 'Failed to edit message.');
+      throw err;
+    }
+  };
+
+  const handleDeleteMessage = async (messageId: string) => {
+    try {
+      await API.delete(`/support/messages/${encodeURIComponent(messageId)}`);
+      toast.success('Message deleted.');
+      await queryClient.invalidateQueries({ queryKey: ['support', 'messages'] });
+      await queryClient.invalidateQueries({ queryKey: ['support', 'media', activeThreadId] });
+    } catch (err: unknown) {
+      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error;
+      toast.error(msg || 'Failed to delete message.');
+    }
+  };
+
+  const handleTranslateMessage = async (messageId: string, targetLang: string, targetLangName: string) => {
+    setTranslatingId(messageId);
+    try {
+      const { data: res } = await API.post(`/support/messages/${encodeURIComponent(messageId)}/translate`, {
+        targetLang,
+        targetLangName,
+      });
+      setTranslations((prev) => ({
+        ...prev,
+        [messageId]: {
+          translatedText: String(res.translatedText || ''),
+          detectedLang: res.detectedLang ? String(res.detectedLang) : null,
+          sourceTranscript: res.sourceTranscript ? String(res.sourceTranscript) : null,
+          targetLang: String(res.targetLang || targetLang),
+          visible: true,
+        },
+      }));
+      if (res.sourceTranscript) {
+        await queryClient.invalidateQueries({ queryKey: ['support', 'messages'] });
+      }
+    } catch (err: unknown) {
+      const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error;
+      toast.error(msg || 'Failed to translate message.');
+    } finally {
+      setTranslatingId(null);
+    }
+  };
+
+  const handleToggleTranslation = (messageId: string) => {
+    setTranslations((prev) => {
+      const existing = prev[messageId];
+      if (!existing) return prev;
+      return {
+        ...prev,
+        [messageId]: { ...existing, visible: !existing.visible },
+      };
     });
   };
 
   if (!user) return null;
 
   const activeThreadMeta = threads.find((t) => t.threadUserId === activeThreadId) || null;
-  const sysAdminHasNoThreads = isSysAdmin && !isLoading && threads.length === 0;
+  const activeThreadTitle = isSysAdmin
+    ? activeThreadMeta?.fullName || activeThreadMeta?.email || 'Support Thread'
+    : 'SysAdmin Support';
+  const sysAdminHasNoThreads =
+    isSysAdmin && !isLoading && threads.length === 0 && threadStatusFilter === 'all' && !debouncedThreadSearch.trim();
+  const canSend =
+    (draftBody.trim().length > 0 || pendingAttachments.length > 0) &&
+    draftBody.length <= 4000 &&
+    !sendMutation.isPending &&
+    !isUploading &&
+    !isRecording &&
+    (!isSysAdmin || Boolean(activeThreadId));
+
+  const formatTimer = (sec: number) => `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, '0')}`;
 
   return (
-    <div className="w-full max-w-6xl mx-auto min-w-0 pb-6">
+    <div className="w-full max-w-6xl mx-auto min-w-0 pb-4">
       <div className="rounded-2xl border border-border bg-card shadow-xs overflow-hidden min-w-0">
-        <div className="flex items-start sm:items-center justify-between gap-2 border-b border-border bg-muted/40 px-4 sm:px-5 py-3.5 sm:py-4">
-          <div className="flex items-start sm:items-center gap-2.5 min-w-0">
-            {isSysAdmin ? (
-              <Inbox className="h-5 w-5 text-primary shrink-0 mt-0.5 sm:mt-0" />
-            ) : (
-              <MessageSquare className="h-5 w-5 text-primary shrink-0 mt-0.5 sm:mt-0" />
-            )}
-            <div className="min-w-0">
-              <h1 className="text-sm sm:text-base font-bold text-foreground">
-                {isSysAdmin ? 'Support Inbox (SysAdmin)' : 'Support Chat'}
-              </h1>
-              <p className="text-xs text-muted-foreground">
-                {isSysAdmin
-                  ? 'Review product-access requests, bug reports, and questions from your team.'
-                  : 'Report pricing questions, bugs, or request access to additional product series.'}
-              </p>
-            </div>
-          </div>
-          {isFetching && !isLoading && <Loader2 className="h-4 w-4 animate-spin text-muted-foreground shrink-0" />}
-        </div>
-
         {sysAdminHasNoThreads ? (
-          <div className="flex flex-col items-center justify-center text-center px-6 py-16 text-muted-foreground space-y-2.5">
+          <div className="flex flex-col items-center justify-center text-center px-6 py-20 text-muted-foreground space-y-2.5">
             <div className="w-12 h-12 rounded-2xl bg-muted/70 border border-border flex items-center justify-center">
               <Inbox className="h-6 w-6 opacity-60" />
             </div>
-            <p className="text-sm font-semibold text-foreground">No user requests yet</p>
+            <p className="text-sm font-semibold text-foreground">No support threads yet</p>
             <p className="text-xs max-w-sm leading-relaxed">
-              Messages sent by sales reps or admins from Support Chat will appear here so you can reply directly.
+              Messages sent by sales reps or admins from Support Chat will appear here so you can triage and reply directly.
             </p>
           </div>
         ) : (
-          <div className={cn('grid min-w-0', isSysAdmin ? 'grid-cols-1 md:grid-cols-[300px_1fr]' : 'grid-cols-1')}>
+          <div className={cn('grid min-w-0', isSysAdmin ? 'grid-cols-1 md:grid-cols-[320px_1fr]' : 'grid-cols-1')}>
+            {/* Telegram-style SysAdmin Thread List */}
             {isSysAdmin && (
               <div
                 className={cn(
-                  'border-b md:border-b-0 md:border-r border-border bg-muted/20 overflow-y-auto h-[calc(100dvh-13rem)] min-h-[420px] max-h-[680px] min-w-0',
-                  mobileShowChat ? 'hidden md:block' : 'block'
+                  'flex flex-col border-b md:border-b-0 md:border-r border-border bg-muted/15 h-[calc(100dvh-9.5rem)] min-h-[480px] max-h-[780px] min-w-0',
+                  mobileShowChat ? 'hidden md:flex' : 'flex'
                 )}
               >
-                {isLoading ? (
-                  <div className="flex h-40 items-center justify-center">
-                    <Loader2 className="h-5 w-5 animate-spin text-primary" />
+                <div className="p-3 border-b border-border space-y-2.5 bg-card/80">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Inbox className="h-4 w-4 text-primary" />
+                      <h1 className="text-sm font-bold text-foreground">Support Inbox</h1>
+                    </div>
+                    {isFetching && !isLoading && (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
+                    )}
                   </div>
-                ) : (
-                  <div className="divide-y divide-border">
-                    {threads.map((thread) => {
+
+                  {/* Thread Search */}
+                  <div className="relative">
+                    <Search className="pointer-events-none absolute left-2.5 top-2.5 h-3.5 w-3.5 text-muted-foreground" />
+                    <input
+                      type="text"
+                      value={threadSearch}
+                      onChange={(e) => setThreadSearch(e.target.value)}
+                      placeholder="Search threads..."
+                      className="h-8 w-full rounded-lg border border-border bg-background pl-8 pr-7 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:ring-2 focus:ring-primary/20"
+                    />
+                    {threadSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setThreadSearch('')}
+                        className="absolute right-2 top-2 text-muted-foreground hover:text-foreground cursor-pointer"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  {/* Open / Resolved Filter Pills */}
+                  <div className="grid grid-cols-3 gap-1 rounded-lg bg-muted/70 p-0.5">
+                    {(['all', 'open', 'resolved'] as const).map((st) => (
+                      <button
+                        key={st}
+                        type="button"
+                        onClick={() => setThreadStatusFilter(st)}
+                        className={cn(
+                          'rounded-md py-1 text-[11px] font-semibold capitalize transition-colors cursor-pointer',
+                          threadStatusFilter === st
+                            ? 'bg-card text-foreground shadow-xs'
+                            : 'text-muted-foreground hover:text-foreground'
+                        )}
+                      >
+                        {st}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+
+                {/* Dense Telegram-like Thread Rows */}
+                <div className="flex-1 overflow-y-auto divide-y divide-border/70 custom-scrollbar">
+                  {isLoading ? (
+                    <div className="flex h-40 items-center justify-center">
+                      <Loader2 className="h-5 w-5 animate-spin text-primary" />
+                    </div>
+                  ) : threads.length === 0 ? (
+                    <div className="px-4 py-12 text-center text-xs text-muted-foreground">
+                      No threads match this filter.
+                    </div>
+                  ) : (
+                    threads.map((thread) => {
                       const selected = thread.threadUserId === activeThreadId;
+                      const displayTitle = thread.fullName || thread.email;
+                      const initials = getInitials(thread.fullName, thread.email);
                       return (
                         <button
                           key={thread.threadUserId}
@@ -219,42 +696,60 @@ export default function Support() {
                             setMobileShowChat(true);
                           }}
                           className={cn(
-                            'w-full px-4 py-3.5 text-left transition-colors cursor-pointer hover:bg-accent/60',
+                            'flex w-full items-start gap-3 px-3.5 py-3 text-left transition-colors cursor-pointer hover:bg-accent/55',
                             selected && 'bg-primary/10 border-l-2 border-l-primary'
                           )}
                         >
-                          <div className="flex items-center justify-between gap-2 min-w-0">
-                            <span className="truncate text-xs font-semibold text-foreground">{thread.email}</span>
-                            {thread.unreadCount > 0 && (
-                              <span className="shrink-0 rounded-full bg-destructive px-1.5 py-0.5 text-[10px] font-bold text-white">
-                                {thread.unreadCount}
+                          <div className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-primary/15 text-xs font-bold text-primary border border-primary/20">
+                            {initials}
+                            {thread.status === 'resolved' && (
+                              <span
+                                title="Resolved"
+                                className="absolute -bottom-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full bg-emerald-500 text-white ring-2 ring-card"
+                              >
+                                <CheckCircle2 className="h-2.5 w-2.5" />
                               </span>
                             )}
                           </div>
-                          <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-muted-foreground">
-                            <span className="capitalize">{thread.role}</span>
-                            <span>{new Date(thread.lastMessageAt).toLocaleDateString()}</span>
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate text-xs font-semibold text-foreground">
+                                {displayTitle}
+                              </span>
+                              <span className="text-[10px] text-muted-foreground shrink-0 tabular-nums">
+                                {formatThreadTime(thread.lastMessageAt)}
+                              </span>
+                            </div>
+                            <div className="mt-0.5 flex items-center justify-between gap-2">
+                              <p className="truncate text-xs text-muted-foreground">
+                                {thread.lastMessage || 'No messages yet'}
+                              </p>
+                              {thread.unreadCount > 0 && (
+                                <span className="shrink-0 rounded-full bg-primary px-1.5 py-0.5 text-[10px] font-bold text-primary-foreground tabular-nums">
+                                  {thread.unreadCount}
+                                </span>
+                              )}
+                            </div>
                           </div>
-                          <p className="mt-1.5 line-clamp-2 text-xs text-muted-foreground break-words">
-                            {thread.lastMessage}
-                          </p>
                         </button>
                       );
-                    })}
-                  </div>
-                )}
+                    })
+                  )}
+                </div>
               </div>
             )}
 
+            {/* Main Conversation Pane */}
             <div
               className={cn(
-                'flex flex-col h-[calc(100dvh-13rem)] min-h-[420px] max-h-[680px] min-w-0',
+                'flex flex-col h-[calc(100dvh-9.5rem)] min-h-[480px] max-h-[780px] min-w-0',
                 isSysAdmin && !mobileShowChat ? 'hidden md:flex' : 'flex'
               )}
             >
-              {isSysAdmin && activeThreadMeta && (
-                <div className="flex items-center justify-between border-b border-border px-3 sm:px-5 py-3 bg-card gap-2 min-w-0">
-                  <div className="flex items-center gap-2 min-w-0">
+              {/* Thread Header */}
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-3.5 sm:px-5 py-3 bg-card min-w-0">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  {isSysAdmin && (
                     <Button
                       type="button"
                       variant="ghost"
@@ -265,120 +760,383 @@ export default function Support() {
                     >
                       <ArrowLeft className="h-4 w-4" />
                     </Button>
-                    <span className="font-semibold text-xs sm:text-sm text-foreground truncate">
-                      {activeThreadMeta.email}
-                    </span>
-                    <RoleBadge role={activeThreadMeta.role} />
+                  )}
+                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary/15 text-xs font-bold text-primary border border-primary/20">
+                    {isSysAdmin
+                      ? getInitials(activeThreadMeta?.fullName, activeThreadMeta?.email || 'U')
+                      : 'SA'}
                   </div>
-                  <span className="text-[11px] text-muted-foreground shrink-0 hidden sm:inline">
-                    {activeThreadMeta.messageCount} message{activeThreadMeta.messageCount === 1 ? '' : 's'}
-                  </span>
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <h2 className="truncate text-sm font-bold text-foreground">{activeThreadTitle}</h2>
+                      {isSysAdmin && activeThreadMeta && <RoleBadge role={activeThreadMeta.role} />}
+                      <Badge
+                        variant="outline"
+                        className={cn(
+                          'text-[10px] px-1.5 py-0 capitalize shrink-0',
+                          activeThreadStatus === 'resolved'
+                            ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                            : 'border-primary/30 bg-primary/10 text-primary'
+                        )}
+                      >
+                        {activeThreadStatus}
+                      </Badge>
+                    </div>
+                    {isSysAdmin && activeThreadMeta?.fullName && (
+                      <p className="truncate text-[11px] text-muted-foreground">{activeThreadMeta.email}</p>
+                    )}
+                    {!isSysAdmin && (
+                      <p className="truncate text-[11px] text-muted-foreground">
+                        Direct support line for pricing, bugs, and access requests
+                      </p>
+                    )}
+                  </div>
+                </div>
+
+                {/* Thread Header Controls: Shared Media, In-Chat Search, Resolve Toggle */}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {activeThreadId && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      onClick={() => setShowSharedMedia(true)}
+                      className="h-8 gap-1.5 text-xs"
+                      title="View shared media, PDF files, and links"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5 text-primary" />
+                      <span className="hidden sm:inline">Shared Media</span>
+                    </Button>
+                  )}
+
+                  {activeThreadId && (
+                    <Button
+                      type="button"
+                      size="icon-sm"
+                      variant={showInChatSearch ? 'default' : 'outline'}
+                      onClick={() => {
+                        setShowInChatSearch((prev) => !prev);
+                        if (showInChatSearch) setInChatQuery('');
+                      }}
+                      title="Search in chat"
+                      aria-label="Search in chat"
+                    >
+                      <Search className="h-3.5 w-3.5" />
+                    </Button>
+                  )}
+
+                  {isSysAdmin && activeThreadId && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant={activeThreadStatus === 'resolved' ? 'outline' : 'secondary'}
+                      disabled={statusMutation.isPending}
+                      onClick={() =>
+                        statusMutation.mutate(activeThreadStatus === 'resolved' ? 'open' : 'resolved')
+                      }
+                      className="h-8 gap-1.5 text-xs"
+                    >
+                      {activeThreadStatus === 'resolved' ? (
+                        <>
+                          <RotateCcw className="h-3.5 w-3.5" />
+                          <span className="hidden sm:inline">Reopen</span>
+                        </>
+                      ) : (
+                        <>
+                          <CheckCircle2 className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400" />
+                          <span className="hidden sm:inline">Resolve</span>
+                        </>
+                      )}
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              {/* In-Chat Search Strip */}
+              {showInChatSearch && (
+                <div className="flex items-center gap-2 border-b border-border bg-muted/35 px-3.5 sm:px-5 py-2">
+                  <Search className="h-3.5 w-3.5 text-muted-foreground shrink-0" />
+                  <input
+                    type="text"
+                    value={inChatQuery}
+                    onChange={(e) => setInChatQuery(e.target.value)}
+                    placeholder="Search in chat..."
+                    autoFocus
+                    className="h-7 flex-1 min-w-0 bg-transparent text-xs text-foreground placeholder:text-muted-foreground outline-none"
+                  />
+                  {searchQuery.isFetching ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin text-muted-foreground" />
+                  ) : debouncedInChatQuery.trim() ? (
+                    <div className="flex items-center gap-1 text-[11px] text-muted-foreground shrink-0 tabular-nums">
+                      <span>
+                        {searchMatches.length > 0
+                          ? `${searchMatchIdx + 1} of ${searchMatches.length}`
+                          : '0 matches'}
+                      </span>
+                      {searchMatches.length > 1 && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextIdx = (searchMatchIdx + 1) % searchMatches.length;
+                              setSearchMatchIdx(nextIdx);
+                              scrollToMessage(searchMatches[nextIdx].id);
+                            }}
+                            className="p-0.5 hover:text-foreground cursor-pointer"
+                            aria-label="Older match"
+                          >
+                            <ChevronUp className="h-3.5 w-3.5" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const nextIdx =
+                                (searchMatchIdx - 1 + searchMatches.length) % searchMatches.length;
+                              setSearchMatchIdx(nextIdx);
+                              scrollToMessage(searchMatches[nextIdx].id);
+                            }}
+                            className="p-0.5 hover:text-foreground cursor-pointer"
+                            aria-label="Newer match"
+                          >
+                            <ChevronDown className="h-3.5 w-3.5" />
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  ) : null}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowInChatSearch(false);
+                      setInChatQuery('');
+                    }}
+                    className="text-muted-foreground hover:text-foreground cursor-pointer"
+                    aria-label="Close in-chat search"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
                 </div>
               )}
 
-              <div className="flex-1 overflow-y-auto p-3.5 sm:p-5 space-y-3 bg-background/50 custom-scrollbar">
+              {/* Message Feed */}
+              <div className="flex-1 overflow-y-auto px-3.5 sm:px-5 py-4 space-y-3.5 bg-background/50 custom-scrollbar">
+                {hasMoreOlder && (
+                  <div className="flex justify-center pb-1">
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      disabled={isLoadingOlder}
+                      onClick={() => void handleLoadOlder()}
+                    >
+                      {isLoadingOlder && <Loader2 className="h-3 w-3 animate-spin mr-1" />}
+                      Load older messages
+                    </Button>
+                  </div>
+                )}
+
                 {isLoading ? (
                   <div className="flex h-full items-center justify-center">
                     <Loader2 className="h-6 w-6 animate-spin text-primary" />
                   </div>
-                ) : messages.length === 0 ? (
+                ) : allMessages.length === 0 ? (
                   <div className="flex h-full flex-col items-center justify-center text-center text-muted-foreground space-y-2 px-4">
                     <MessageSquare className="h-8 w-8 opacity-40" />
                     <p className="text-sm font-medium text-foreground">Start a conversation with SysAdmin</p>
                     <p className="text-xs max-w-sm">
-                      Need access to another product series, spotted a pricing question, or want to suggest a feature? Send a note below.
+                      Send text, PDFs, screenshots, or voice notes. Right-click or tap the menu on any message to reply, edit, or translate.
                     </p>
                   </div>
                 ) : (
-                  messages.map((msg) => {
-                    const isMine = msg.sender_id === user.id;
-                    return (
-                      <div key={msg.id} className={cn('flex flex-col', isMine ? 'items-end' : 'items-start')}>
-                        <div
-                          className={cn(
-                            'max-w-[88%] sm:max-w-[80%] rounded-2xl px-3.5 sm:px-4 py-2.5 text-sm leading-relaxed shadow-xs whitespace-pre-wrap break-words',
-                            isMine
-                              ? 'bg-user-bubble text-user-bubble-foreground rounded-br-sm'
-                              : 'bg-card border border-border text-foreground rounded-bl-sm'
-                          )}
-                        >
-                          {!isMine && (
-                            <div className="mb-1 text-[10px] font-bold uppercase tracking-wider text-primary">
-                              {msg.sender_role === 'sysadmin' ? 'SysAdmin' : msg.sender_role}
-                            </div>
-                          )}
-                          {msg.body}
-                        </div>
-                        <div className="mt-1 flex items-center gap-1.5 px-1 text-[10px] text-muted-foreground">
-                          <span>
-                            {new Date(msg.created_at).toLocaleString(undefined, {
-                              month: 'short',
-                              day: 'numeric',
-                              hour: 'numeric',
-                              minute: '2-digit',
-                            })}
-                          </span>
-                          {isMine && msg.read_at && (
-                            <span className="inline-flex items-center gap-0.5 text-primary" title="Read">
-                              <CheckCheck className="h-3 w-3" /> Read
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                    );
-                  })
+                  allMessages.map((msg) => (
+                    <SupportMessageBubble
+                      key={msg.id}
+                      message={msg}
+                      isMine={msg.sender_id === user.id}
+                      canModerateDelete={isSysAdmin}
+                      isHighlighted={highlightedMsgId === msg.id}
+                      preferredLang={preferredLang}
+                      translation={translations[msg.id]}
+                      isTranslating={translatingId === msg.id}
+                      onReply={(target) => {
+                        setReplyTo(target);
+                        textareaRef.current?.focus();
+                      }}
+                      onEdit={handleEditMessage}
+                      onDelete={handleDeleteMessage}
+                      onTranslate={handleTranslateMessage}
+                      onToggleTranslationVisibility={handleToggleTranslation}
+                      onJumpToMessage={scrollToMessage}
+                    />
+                  ))
                 )}
                 <div ref={messagesEndRef} />
               </div>
 
-              <div className="border-t border-border bg-card p-3 sm:p-4">
-                <div className="flex items-end gap-2">
-                  <Textarea
-                    value={draftBody}
-                    onChange={(e) => setDraftBody(e.target.value)}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !e.shiftKey) {
-                        e.preventDefault();
-                        handleSend();
+              {/* Dalibor-style Rounded Composer */}
+              <div className="border-t border-border bg-background/80 p-3 sm:p-4">
+                <div className="rounded-3xl bg-card border border-border shadow-md transition-shadow focus-within:ring-2 focus-within:ring-primary/25 overflow-hidden">
+                  {replyTo && (
+                    <div className="flex items-center justify-between gap-2 px-4 py-2 bg-muted/60 border-b border-border text-xs text-muted-foreground">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Reply className="h-3.5 w-3.5 text-primary shrink-0" />
+                        <span className="truncate">
+                          Replying to <strong className="text-foreground">{replyTo.sender_name}</strong>:{' '}
+                          &ldquo;{(replyTo.body || '[Attachment]').slice(0, 90)}&rdquo;
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setReplyTo(null)}
+                        className="hover:text-foreground cursor-pointer shrink-0"
+                        aria-label="Cancel reply"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  )}
+
+                  {pendingAttachments.length > 0 && (
+                    <div className="flex flex-wrap gap-2 px-4 pt-2.5 pb-2 border-b border-border/50 bg-muted/20">
+                      {pendingAttachments.map((att) => (
+                        <div
+                          key={att.attachmentId}
+                          className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-card px-2.5 py-1 text-xs max-w-[220px]"
+                        >
+                          {att.kind === 'image' ? (
+                            <ImageIcon className="h-3.5 w-3.5 text-primary shrink-0" />
+                          ) : att.kind === 'audio' ? (
+                            <Volume2 className="h-3.5 w-3.5 text-primary shrink-0" />
+                          ) : (
+                            <FileText className="h-3.5 w-3.5 text-primary shrink-0" />
+                          )}
+                          <span className="truncate font-medium text-foreground">{att.fileName}</span>
+                          <span className="text-[10px] text-muted-foreground shrink-0">
+                            ({formatBytes(att.sizeBytes)})
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setPendingAttachments((prev) =>
+                                prev.filter((item) => item.attachmentId !== att.attachmentId)
+                              )
+                            }
+                            className="text-muted-foreground hover:text-destructive cursor-pointer shrink-0"
+                            aria-label={`Remove ${att.fileName}`}
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="px-4 pt-3 pb-1.5">
+                    <textarea
+                      ref={textareaRef}
+                      rows={1}
+                      value={draftBody}
+                      maxLength={4000}
+                      disabled={sendMutation.isPending || (isSysAdmin && !activeThreadId)}
+                      onChange={(e) => setDraftBody(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter' && !e.shiftKey) {
+                          e.preventDefault();
+                          if (canSend) handleSend();
+                        }
+                      }}
+                      placeholder={
+                        isRecording
+                          ? `Recording voice note (${formatTimer(recordingSec)})... click Stop when done`
+                          : isSysAdmin
+                            ? activeThreadId
+                              ? 'Reply to this thread...'
+                              : 'Select a thread to reply'
+                            : 'Write a message, attach PDFs/images, or record a voice note...'
                       }
-                    }}
-                    disabled={sendMutation.isPending || (isSysAdmin && !activeThreadId)}
-                    placeholder={
-                      isSysAdmin
-                        ? activeThreadId
-                          ? 'Reply to this user...'
-                          : 'Select a user thread to reply'
-                        : 'Write a message to SysAdmin...'
-                    }
-                    rows={2}
-                    maxLength={4000}
-                    className="min-h-[52px] max-h-36 resize-none bg-background border-input text-base sm:text-sm"
-                  />
-                  <Button
-                    type="button"
-                    onClick={handleSend}
-                    disabled={!draftBody.trim() || sendMutation.isPending || (isSysAdmin && !activeThreadId)}
-                    className="h-11 px-3 sm:px-4 shrink-0"
-                    aria-label="Send support message"
-                  >
-                    {sendMutation.isPending ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <>
-                        <Send className="h-4 w-4 sm:mr-1.5" />
-                        <span className="hidden sm:inline">Send</span>
-                      </>
-                    )}
-                  </Button>
-                </div>
-                <div className="mt-1.5 flex justify-end text-[10px] text-muted-foreground">
-                  {draftBody.length} / 4000
+                      className="w-full resize-none bg-transparent text-sm text-foreground placeholder:text-muted-foreground outline-none leading-relaxed max-h-[150px]"
+                    />
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+                    <div className="flex items-center gap-1">
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        multiple
+                        accept=".pdf,image/jpeg,image/png,image/webp,image/gif,audio/webm,audio/mp4,audio/mpeg,audio/ogg,audio/wav"
+                        className="hidden"
+                        onChange={(e) => void handleFilesSelected(e.target.files)}
+                      />
+                      <Button
+                        type="button"
+                        size="icon-sm"
+                        variant="ghost"
+                        disabled={isUploading || isRecording || (isSysAdmin && !activeThreadId)}
+                        onClick={() => fileInputRef.current?.click()}
+                        title={`Attach PDF, image, or audio (up to ${Math.round(maxUploadBytes / (1024 * 1024))} MB)`}
+                        aria-label="Attach file"
+                        className="rounded-full"
+                      >
+                        {isUploading ? (
+                          <Loader2 className="h-4 w-4 animate-spin text-primary" />
+                        ) : (
+                          <Paperclip className="h-4 w-4" />
+                        )}
+                      </Button>
+
+                      <Button
+                        type="button"
+                        size={isRecording ? 'sm' : 'icon-sm'}
+                        variant={isRecording ? 'destructive' : 'ghost'}
+                        disabled={isUploading || (isSysAdmin && !activeThreadId)}
+                        onClick={() => void handleToggleRecording()}
+                        title={isRecording ? 'Stop recording' : 'Record voice message'}
+                        aria-label={isRecording ? 'Stop recording' : 'Record voice message'}
+                        className="rounded-full gap-1.5"
+                      >
+                        {isRecording ? (
+                          <>
+                            <Square className="h-3 w-3 fill-current" />
+                            <span className="font-mono text-xs tabular-nums">{formatTimer(recordingSec)}</span>
+                          </>
+                        ) : (
+                          <Mic className="h-4 w-4" />
+                        )}
+                      </Button>
+                    </div>
+
+                    <div className="flex items-center gap-2.5">
+                      <LetterLimit current={draftBody.length} max={4000} />
+                      <Button
+                        type="button"
+                        size="icon-sm"
+                        onClick={handleSend}
+                        disabled={!canSend}
+                        aria-label="Send message"
+                        className="rounded-full h-8 w-8"
+                      >
+                        {sendMutation.isPending ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <ArrowUp className="h-4 w-4" />
+                        )}
+                      </Button>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
           </div>
         )}
       </div>
+
+      <SupportSharedMediaDialog
+        open={showSharedMedia}
+        onOpenChange={setShowSharedMedia}
+        threadUserId={activeThreadId}
+        threadTitle={activeThreadTitle}
+      />
     </div>
   );
 }

@@ -70,7 +70,7 @@
     }
   ],
   "triggers": {
-    "crons": ["0 9 */4 * *"]
+    "crons": ["0 9 * * *"]
   },
   "vars": {
     "AI_PROVIDER": "workers-ai",

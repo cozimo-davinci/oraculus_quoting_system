@@ -137,12 +137,22 @@ app.use('/api/*', async (c, next) => {
       c.header('X-RateLimit-Limit', '20');
       return c.json({ error: 'Too many PDF requests. Please slow down.' }, 429);
     }
-  } else if (path.startsWith('/api/ai/') && !isRead) {
+  } else if (
+    (path.startsWith('/api/ai/') && !isRead) ||
+    (path.startsWith('/api/support/') && path.endsWith('/translate') && !isRead)
+  ) {
     const ok = await enforceRateLimit(c.env.AI_RATE_LIMITER, `ai:${subject}`, 30);
     if (!ok) {
       c.header('Retry-After', '30');
       c.header('X-RateLimit-Limit', '30');
       return c.json({ error: 'Too many AI requests. Please slow down.' }, 429);
+    }
+  } else if (path === '/api/support/attachments/sign' && !isRead) {
+    const ok = await enforceRateLimit(c.env.PDF_RATE_LIMITER, `sup_up:${subject}`, 20);
+    if (!ok) {
+      c.header('Retry-After', '30');
+      c.header('X-RateLimit-Limit', '20');
+      return c.json({ error: 'Too many attachment upload requests. Please slow down.' }, 429);
     }
   } else if (path.startsWith('/api/address/')) {
     const ok = await enforceRateLimit(c.env.ADDRESS_RATE_LIMITER, `addr:${subject}`, 40);

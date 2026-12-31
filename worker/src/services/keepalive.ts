@@ -8,6 +8,8 @@ export interface KeepaliveResult {
   authHealthOk: boolean;
   authAdminOk: boolean;
   voiceOrphansRemoved: number;
+  supportOrphansRemoved: number;
+  supportOrphanBytesFreed: number;
   expiredIdempotencyKeysRemoved: number;
   expiredProposalsRemoved: number;
   zombieConversationsRecovered: number;
@@ -30,6 +32,8 @@ export async function runSupabaseKeepalive(env: Env, cron: string): Promise<Keep
   let authHealthOk = false;
   let authAdminOk = false;
   let voiceOrphansRemoved = 0;
+  let supportOrphansRemoved = 0;
+  let supportOrphanBytesFreed = 0;
   let expiredIdempotencyKeysRemoved = 0;
   let expiredProposalsRemoved = 0;
   let zombieConversationsRecovered = 0;
@@ -43,6 +47,8 @@ export async function runSupabaseKeepalive(env: Env, cron: string): Promise<Keep
       authHealthOk,
       authAdminOk,
       voiceOrphansRemoved,
+      supportOrphansRemoved,
+      supportOrphanBytesFreed,
       expiredIdempotencyKeysRemoved,
       expiredProposalsRemoved,
       zombieConversationsRecovered,
@@ -122,6 +128,44 @@ export async function runSupabaseKeepalive(env: Env, cron: string): Promise<Keep
     errors.push(`voice_gc_exception: ${(err as Error).message}`);
   }
 
+  // 4b. Safe SQL-verified orphan support-attachment GC (pending >24h, soft-deleted, or unlinked)
+  try {
+    const { data: supportOrphans, error: supRpcErr } = await adminDb.rpc(
+      'find_unreferenced_support_attachments',
+      {
+        p_older_than_hours: 24,
+        p_limit: 100,
+      }
+    );
+    if (supRpcErr || !Array.isArray(supportOrphans)) {
+      errors.push(`support_gc_rpc: ${supRpcErr?.message || 'Unexpected non-array response'}`);
+    } else {
+      const rows = (supportOrphans as Array<{ path?: string; size_bytes?: number }>).filter(
+        (r) => typeof r.path === 'string' && r.path.trim().length > 0
+      );
+      const paths = rows.map((r) => String(r.path).trim());
+      if (paths.length > 0) {
+        const { error: rmErr } = await adminDb.storage.from('support-attachments').remove(paths);
+        if (rmErr) {
+          errors.push(`support_gc_remove: ${rmErr.message}`);
+        } else {
+          supportOrphansRemoved = paths.length;
+          supportOrphanBytesFreed = rows.reduce((sum, r) => sum + Number(r.size_bytes || 0), 0);
+          await adminDb.from('support_attachments').delete().in('storage_path', paths);
+          logJson(paths.length >= 100 ? 'warn' : 'info', {
+            requestId,
+            event: 'support_orphan_swept',
+            count: supportOrphansRemoved,
+            bytesFreed: supportOrphanBytesFreed,
+            hitBatchCap: paths.length >= 100,
+          });
+        }
+      }
+    }
+  } catch (err) {
+    errors.push(`support_gc_exception: ${(err as Error).message}`);
+  }
+
   // 5. Batched SQL cleanup for expired idempotency keys, >7d proposals, expired locks/presence & zombie AI runs
   try {
     const { data: pruned, error: pruneErr } = await adminDb.rpc('prune_stale_runtime_data');
@@ -149,6 +193,8 @@ export async function runSupabaseKeepalive(env: Env, cron: string): Promise<Keep
     authHealthOk,
     authAdminOk,
     voiceOrphansRemoved,
+    supportOrphansRemoved,
+    supportOrphanBytesFreed,
     expiredIdempotencyKeysRemoved,
     expiredProposalsRemoved,
     zombieConversationsRecovered,
@@ -162,6 +208,8 @@ export async function runSupabaseKeepalive(env: Env, cron: string): Promise<Keep
     authHealthOk,
     authAdminOk,
     voiceOrphansRemoved,
+    supportOrphansRemoved,
+    supportOrphanBytesFreed,
     expiredIdempotencyKeysRemoved,
     expiredProposalsRemoved,
     zombieConversationsRecovered,

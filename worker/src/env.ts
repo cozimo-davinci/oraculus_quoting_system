@@ -42,6 +42,7 @@ export interface Env {
   GROQ_MODEL?: string;
   APP_ORIGIN?: string;
   ALLOWED_ORIGINS?: string;
+  SUPPORT_MAX_UPLOAD_BYTES?: string;
 }
 
 export interface VerifiedJwtClaims {

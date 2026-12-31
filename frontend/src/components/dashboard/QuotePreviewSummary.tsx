@@ -8,7 +8,12 @@ import {
   Phone,
   User,
 } from 'lucide-react';
+import {
+  getProductTypeLabel,
+  type QuoteProductPreviewItem,
+} from '@sliding-doors/shared';
 import { Badge } from '@/components/ui/badge';
+import { ProductThumbnail } from '@/components/products/ProductThumbnail';
 
 export interface QuoteSummaryData {
   id: string;
@@ -22,6 +27,8 @@ export interface QuoteSummaryData {
   postal_code: string | null;
   notes: string | null;
   series: string | null;
+  series_list?: string[] | null;
+  product_previews?: QuoteProductPreviewItem[] | null;
   status?: string | null;
   total: number | null;
   option_count?: number | null;
@@ -47,6 +54,32 @@ export function QuotePreviewSummary({ quote }: QuotePreviewSummaryProps) {
     : null;
   const createdLabel = quote.created_at ? new Date(quote.created_at).toLocaleDateString() : null;
   const showCreatedSeparately = Boolean(createdLabel && updatedLabel && createdLabel !== updatedLabel);
+
+  const seriesList =
+    Array.isArray(quote.series_list) && quote.series_list.length > 0
+      ? quote.series_list
+      : quote.series
+        ? [quote.series]
+        : [];
+
+  const productPreviews: QuoteProductPreviewItem[] =
+    Array.isArray(quote.product_previews) && quote.product_previews.length > 0
+      ? quote.product_previews
+      : quote.series
+        ? [
+            {
+              optionId: 'fallback-1',
+              label: 'Option 1',
+              productType: 'sliding_door',
+              series: quote.series,
+              quantity: 1,
+            },
+          ]
+        : [];
+
+  const totalItems = Math.max(optionCount ?? 0, productPreviews.length);
+  const remainingCount = Math.max(0, totalItems - productPreviews.length);
+  const isSingleProduct = productPreviews.length === 1;
 
   return (
     <div className="space-y-3 text-left">
@@ -78,12 +111,15 @@ export function QuotePreviewSummary({ quote }: QuotePreviewSummaryProps) {
       </div>
 
       <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-        {quote.series && (
-          <span className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 font-mono uppercase text-foreground">
+        {seriesList.map((s) => (
+          <span
+            key={s}
+            className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5 font-mono uppercase text-foreground"
+          >
             <Layers className="h-3 w-3 text-primary" />
-            {quote.series}
+            {s}
           </span>
-        )}
+        ))}
         {optionCount !== null && (
           <span className="inline-flex items-center gap-1 rounded-md bg-muted px-2 py-0.5">
             <FileText className="h-3 w-3" />
@@ -108,6 +144,59 @@ export function QuotePreviewSummary({ quote }: QuotePreviewSummaryProps) {
           </span>
         )}
       </div>
+
+      {/* Product Visuals & Series Gallery (extensible across product types) */}
+      {productPreviews.length > 0 && (
+        <div className="space-y-1.5">
+          <div className={isSingleProduct ? 'grid grid-cols-1 gap-2' : 'grid grid-cols-2 gap-2'}>
+            {productPreviews.map((item, idx) => {
+              const typeLabel = getProductTypeLabel(item.productType);
+              return (
+                <div
+                  key={`${item.optionId}-${idx}`}
+                  className={
+                    isSingleProduct
+                      ? 'flex items-center gap-3 rounded-xl border border-border/75 bg-muted/30 p-2'
+                      : 'flex flex-col rounded-xl border border-border/75 bg-muted/30 p-2 space-y-1.5 min-w-0'
+                  }
+                >
+                  <ProductThumbnail
+                    item={item}
+                    idPrefix={`qprev-${quote.id.slice(0, 8)}-${idx}`}
+                    maxHeight={isSingleProduct ? 76 : 64}
+                    className={isSingleProduct ? 'h-[86px] w-[112px] shrink-0' : 'h-[74px] w-full'}
+                  />
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="inline-flex items-center rounded bg-primary/12 px-1.5 py-0.5 font-mono text-[10px] font-bold uppercase text-primary truncate">
+                        {item.series}
+                      </span>
+                      {item.quantity > 1 && (
+                        <span className="rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] font-semibold text-foreground shrink-0">
+                          ×{item.quantity}
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-[11px] font-semibold text-foreground truncate" title={`${typeLabel} — ${item.label}`}>
+                      {typeLabel}
+                    </div>
+                    {(item.panelsLabel || item.dimensionsLabel) && (
+                      <div className="text-[10px] text-muted-foreground font-mono truncate">
+                        {[item.panelsLabel, item.dimensionsLabel].filter(Boolean).join(' · ')}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+          {remainingCount > 0 && (
+            <div className="text-center text-[10px] font-semibold text-muted-foreground">
+              +{remainingCount} more {remainingCount === 1 ? 'product' : 'products'} in this quote
+            </div>
+          )}
+        </div>
+      )}
 
       {(quote.email || quote.phone || locationParts.length > 0) && (
         <div className="space-y-1.5 rounded-xl border border-border/70 bg-muted/40 p-2.5 text-xs">

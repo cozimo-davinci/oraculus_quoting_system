@@ -46,7 +46,7 @@ import {
 import { useNavigate } from 'react-router-dom';
 import { Expandable, ExpandableContent, ExpandableTrigger } from '@/components/ui/expandable';
 import API from '@/services/api';
-import { hasRoleAtLeast } from '@sliding-doors/shared';
+import { hasRoleAtLeast, type QuoteProductPreviewItem } from '@sliding-doors/shared';
 import { useAuth } from '@/context/AuthContext';
 import { DeleteQuoteDrawer } from '@/components/util-component/delete-quote-drawer';
 import { QuoteNameEditSheet } from '@/components/util-component/quote-name-edit-sheet';
@@ -65,6 +65,8 @@ export type Quote = {
     can_edit?: boolean;
     can_delete?: boolean;
     series: string | null;
+    series_list?: string[] | null;
+    product_previews?: QuoteProductPreviewItem[] | null;
     status?: 'draft' | 'saved' | string | null;
     config?: Record<string, unknown>;
     price_breakdown?: Record<string, unknown> | null;
@@ -679,7 +681,11 @@ export default function Dashboard() {
                                                 {canHover ? (
                                                     <HoverCard openDelay={260} closeDelay={120}>
                                                         <HoverCardTrigger asChild>{quoteTitleTrigger}</HoverCardTrigger>
-                                                        <HoverCardContent align="start" side="bottom" className="w-80">
+                                                        <HoverCardContent
+                                                            align="start"
+                                                            side="bottom"
+                                                            className="w-[380px] max-w-[calc(100vw-2rem)]"
+                                                        >
                                                             <QuotePreviewSummary quote={quote} />
                                                         </HoverCardContent>
                                                     </HoverCard>
@@ -1014,7 +1020,7 @@ export default function Dashboard() {
 
             {/* Touch / Keyboard Quick Preview Dialog */}
             <Dialog open={!!previewTargetQuote} onOpenChange={(open) => !open && setPreviewTargetQuote(null)}>
-                <DialogContent className="bg-card border-border text-foreground sm:max-w-md max-h-[85vh] overflow-y-auto">
+                <DialogContent className="bg-card border-border text-foreground sm:max-w-lg max-h-[85vh] overflow-y-auto">
                     <DialogHeader>
                         <DialogTitle>Quote Preview</DialogTitle>
                         <DialogDescription>

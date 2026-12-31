@@ -1,6 +1,7 @@
 import { z } from 'zod';
 import type { QuoteConfig, PriceBreakdown, DoorSeries } from '../pricing/types';
 import { CATALOG_VERSION } from '../catalog/standardLookup';
+import { formatArchitecturalInches } from '../catalog/helpers';
 import { CatalogPatchSchema } from '../catalog/effectiveCatalog';
 import { normalizeSupportedLanguageCode } from '../constants/languages';
 
@@ -686,4 +687,160 @@ export function normalizeStoredQuote(row: Record<string, unknown>): NormalizedSt
     version: row.version !== undefined && row.version !== null ? Number(row.version) : 1,
     options: normalizedOptions,
   };
+}
+
+/**
+ * Extensible product type identifier for multi-product Oraculus quotes.
+ * Currently `'sliding_door'`; future product lines (windows, entry doors, etc.) append here.
+ */
+export type ProductType = 'sliding_door' | (string & {});
+
+export const PRODUCT_TYPE_LABELS: Record<string, string> = {
+  sliding_door: 'Sliding Door',
+};
+
+export function getProductTypeLabel(productType: string): string {
+  return PRODUCT_TYPE_LABELS[productType] || productType.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+}
+
+/**
+ * Compact visual subset of QuoteConfig required to render an accurate SVG thumbnail
+ * without sending full pricing/notes/metadata payloads over GET /api/quotes.
+ */
+export type DoorVisualSpec = Pick<
+  QuoteConfig,
+  | 'activeSeries'
+  | 'panels'
+  | 'operation'
+  | 'isCustom'
+  | 'standardW'
+  | 'standardH'
+  | 'customW'
+  | 'customH'
+  | 'exteriorColor'
+  | 'interiorColor'
+  | 'tuttonero'
+  | 'miniBlinds'
+  | 'selectedGlazing'
+  | 'grillStyle'
+  | 'grillCols'
+  | 'grillRows'
+  | 'transomSize'
+  | 'transomHeightInches'
+  | 'transomSpan'
+  | 'transomShape'
+  | 'transomPrivacy'
+  | 'transomSplit'
+  | 'transomLegHeight'
+  | 'transomLegMode'
+  | 'transomLegInches'
+  | 'sideliteQuantity'
+  | 'sidelitePosition'
+  | 'sideliteSize'
+  | 'sideliteWidthInches'
+  | 'sideliteGlass'
+>;
+
+export interface QuoteProductPreviewItem {
+  optionId: string;
+  label: string;
+  productType: ProductType;
+  series: string;
+  quantity: number;
+  panelsLabel?: string;
+  dimensionsLabel?: string;
+  visualSpec?: DoorVisualSpec;
+  imageUrl?: string | null;
+}
+
+function pickDoorVisualSpec(cfg: QuoteConfig): DoorVisualSpec {
+  return {
+    activeSeries: cfg.activeSeries,
+    panels: cfg.panels,
+    operation: cfg.operation,
+    isCustom: cfg.isCustom,
+    standardW: cfg.standardW,
+    standardH: cfg.standardH,
+    customW: cfg.customW,
+    customH: cfg.customH,
+    exteriorColor: cfg.exteriorColor,
+    interiorColor: cfg.interiorColor,
+    tuttonero: cfg.tuttonero,
+    miniBlinds: cfg.miniBlinds,
+    selectedGlazing: cfg.selectedGlazing,
+    grillStyle: cfg.grillStyle,
+    grillCols: cfg.grillCols,
+    grillRows: cfg.grillRows,
+    transomSize: cfg.transomSize,
+    transomHeightInches: cfg.transomHeightInches,
+    transomSpan: cfg.transomSpan,
+    transomShape: cfg.transomShape,
+    transomPrivacy: cfg.transomPrivacy,
+    transomSplit: cfg.transomSplit,
+    transomLegHeight: cfg.transomLegHeight,
+    transomLegMode: cfg.transomLegMode,
+    transomLegInches: cfg.transomLegInches,
+    sideliteQuantity: cfg.sideliteQuantity,
+    sidelitePosition: cfg.sidelitePosition,
+    sideliteSize: cfg.sideliteSize,
+    sideliteWidthInches: cfg.sideliteWidthInches,
+    sideliteGlass: cfg.sideliteGlass,
+  };
+}
+
+/**
+ * Extracts up to `maxItems` compact product preview items from a raw public.quotes row
+ * for fast hover-card and summary rendering without exposing raw config/options JSONB.
+ */
+export function extractQuoteProductPreviews(
+  row: Record<string, unknown>,
+  maxItems = 4
+): QuoteProductPreviewItem[] {
+  const normalized = normalizeStoredQuote(row);
+  const rawOptions = Array.isArray(row.options) ? (row.options as Array<Record<string, unknown>>) : null;
+
+  return normalized.options.slice(0, Math.max(1, maxItems)).map((opt, idx) => {
+    const cfg = opt.config;
+    const rawOpt = rawOptions?.[idx];
+    const productType: ProductType =
+      typeof rawOpt?.productType === 'string' && rawOpt.productType.trim()
+        ? rawOpt.productType.trim()
+        : 'sliding_door';
+    const imageUrl =
+      typeof rawOpt?.imageUrl === 'string' && /^(\/|https?:\/\/)/i.test(rawOpt.imageUrl.trim())
+        ? rawOpt.imageUrl.trim()
+        : null;
+
+    const w = cfg.isCustom ? cfg.customW : cfg.standardW;
+    const h = cfg.isCustom ? cfg.customH : cfg.standardH;
+
+    return {
+      optionId: opt.tabId,
+      label: opt.tabName,
+      productType,
+      series: cfg.activeSeries,
+      quantity: Math.max(1, Math.trunc(Number(cfg.doorQuantity) || 1)),
+      panelsLabel: `${cfg.panels}P`,
+      dimensionsLabel: `${formatArchitecturalInches(w)} × ${formatArchitecturalInches(h)}`,
+      visualSpec: productType === 'sliding_door' ? pickDoorVisualSpec(cfg) : undefined,
+      imageUrl,
+    };
+  });
+}
+
+/**
+ * Extracts the ordered unique list of product series present across all options in a quote row.
+ */
+export function extractQuoteSeriesList(row: Record<string, unknown>): string[] {
+  const normalized = normalizeStoredQuote(row);
+  const seen = new Set<string>();
+  const list: string[] = [];
+  for (const opt of normalized.options) {
+    const s = opt.config.activeSeries;
+    if (s && !seen.has(s)) {
+      seen.add(s);
+      list.push(s);
+    }
+  }
+  return list.length > 0 ? list : [normalized.series];
 }

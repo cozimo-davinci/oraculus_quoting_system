@@ -2,6 +2,8 @@ import {
   DoorConfigSchema,
   MAX_QUOTE_OPTIONS,
   createDefaultQuoteConfig,
+  extractQuoteProductPreviews,
+  extractQuoteSeriesList,
   hasRoleAtLeast,
   priceQuoteOptions,
   normalizeStoredQuote,
@@ -43,6 +45,9 @@ export interface HydratedQuoteResponse {
 
 const QUOTE_SUMMARY_COLUMNS =
   'id, user_id, created_by, assigned_to, series, status, quote_name, customer_name, email, phone, address, city, province, postal_code, notes, total, saved_total, catalog_version, version, option_count, created_at, updated_at';
+
+/** Server-only selection for listQuotes so we can derive compact product_previews and strip raw JSONB before sending. */
+const QUOTE_LIST_SELECT_COLUMNS = `${QUOTE_SUMMARY_COLUMNS}, options, config`;
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
@@ -227,7 +232,7 @@ export const QuoteService = {
     const db = createUserSupabase(env, actor.accessToken);
     let query = db
       .from('quotes')
-      .select(QUOTE_SUMMARY_COLUMNS, { count: 'exact' })
+      .select(QUOTE_LIST_SELECT_COLUMNS, { count: 'exact' })
       .order(sortBy, { ascending, nullsFirst: false })
       .order('id', { ascending: false })
       .range(from, to);
@@ -299,12 +304,19 @@ export const QuoteService = {
     const enriched = rows.map((r) => {
       const createdBy = String(r.created_by || r.user_id || '');
       const assignedTo = String(r.assigned_to || r.user_id || '');
+      const productPreviews = extractQuoteProductPreviews(r, 4);
+      const seriesList = extractQuoteSeriesList(r);
+      const { options: _rawOptions, config: _rawConfig, ...summaryRow } = r;
+      void _rawOptions;
+      void _rawConfig;
       return {
-        ...r,
+        ...summaryRow,
         created_by_name: nameMap.get(createdBy) ?? null,
         assigned_to_name: nameMap.get(assignedTo) ?? null,
         can_edit: isAdmin || createdBy === actor.userId || assignedTo === actor.userId,
         can_delete: isAdmin || createdBy === actor.userId,
+        series_list: seriesList,
+        product_previews: productPreviews,
       };
     });
 

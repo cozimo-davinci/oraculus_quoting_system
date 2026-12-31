@@ -39,6 +39,7 @@ import {
     AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
 import { Input } from '@/components/ui/input';
+import { SearchInput } from '@/components/ui/search-input';
 import { Label } from '@/components/ui/label';
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import {
@@ -47,7 +48,6 @@ import {
     Loader2,
     Lock,
     RefreshCw,
-    Search,
     Shield,
     Trash2,
     User,
@@ -58,6 +58,7 @@ import { Badge } from '@/components/ui/badge';
 type UserData = {
     id: string;
     email?: string;
+    fullName?: string | null;
     role: UserRole;
     allowedSeries: ActiveDoorSeries[];
     created_at: string;
@@ -111,9 +112,14 @@ export default function AllUsers() {
         fetchUsers();
     }, [fetchUsers]);
 
-    const filteredUsers = users.filter((u) =>
-        u.email?.toLowerCase().includes(searchTerm.toLowerCase())
-    );
+    const normalizedSearch = searchTerm.trim().toLowerCase();
+    const filteredUsers = normalizedSearch
+        ? users.filter(
+              (u) =>
+                  u.email?.toLowerCase().includes(normalizedSearch) ||
+                  u.fullName?.toLowerCase().includes(normalizedSearch)
+          )
+        : users;
 
     const canEditTarget = (target: UserData): boolean => {
         if (isSysAdmin) return true;
@@ -243,13 +249,14 @@ export default function AllUsers() {
                 </div>
             </div>
 
-            <div className="relative">
-                <Search className="absolute left-3 top-3 h-4 w-4 text-muted-foreground" />
-                <Input
-                    placeholder="Search users by email..."
-                    className="pl-9 bg-card border-border text-foreground"
+            <div className="flex flex-wrap items-center justify-between gap-3">
+                <SearchInput
                     value={searchTerm}
-                    onChange={(e) => setSearchTerm(e.target.value)}
+                    onChange={setSearchTerm}
+                    placeholder="Search users by name or email..."
+                    collapsedWidth={240}
+                    expandedWidth={340}
+                    resultBadge={normalizedSearch ? filteredUsers.length : null}
                 />
             </div>
 
@@ -287,9 +294,12 @@ export default function AllUsers() {
                                     <TableRow key={target.id} className="border-b border-border hover:bg-muted/40">
                                         <TableCell>
                                             <div className="flex flex-col">
-                                                <span className="font-medium text-foreground">{target.email}</span>
-                                                <span className="text-xs text-muted-foreground font-mono">
-                                                    ID: {target.id.slice(0, 8)}...
+                                                <span className="font-medium text-foreground">
+                                                    {target.fullName?.trim() || target.email}
+                                                </span>
+                                                <span className="text-xs text-muted-foreground">
+                                                    {target.fullName?.trim() ? `${target.email} · ` : ''}
+                                                    <span className="font-mono">ID: {target.id.slice(0, 8)}...</span>
                                                 </span>
                                             </div>
                                         </TableCell>

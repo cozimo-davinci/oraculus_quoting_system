@@ -20,6 +20,7 @@ const Calculator = lazyWithRetry(() => import('@/app/routes/Calculator'));
 const QuotePreview = lazyWithRetry(() => import('@/app/routes/QuotePreview'));
 const AiAssistant = lazyWithRetry(() => import('@/app/routes/AiAssistant'));
 const Profile = lazyWithRetry(() => import('@/app/routes/Profile'));
+const Support = lazyWithRetry(() => import('@/app/routes/Support'));
 
 function RouteLoader() {
   return (
@@ -74,6 +75,7 @@ const router = createBrowserRouter([
                   { path: '/assistant', element: <LazyPage><AiAssistant /></LazyPage> },
                   { path: '/assistant/:conversationId', element: <LazyPage><AiAssistant /></LazyPage> },
                   { path: '/profile', element: <LazyPage><Profile /></LazyPage> },
+                  { path: '/support', element: <LazyPage><Support /></LazyPage> },
                   { path: '/', element: <Navigate to="/dashboard" replace /> },
                   {
                     element: <ProtectedRoute requiredRole="admin" />,

@@ -45,7 +45,7 @@ function getInitials(fullName?: string | null, email?: string): string {
 export function ProfileDropdown() {
   const navigate = useNavigate();
   const location = useLocation();
-  const isOnProfile = location.pathname === '/profile';
+  const isOnSupport = location.pathname === '/support';
   const { user, logout } = useAuth();
   const { resolvedTheme, setTheme } = useTheme();
   const resetConfigAndTabs = useQuoteStore((s) => s.resetConfigAndTabs);
@@ -57,8 +57,8 @@ export function ProfileDropdown() {
       return { unreadCount: Number(data?.unreadCount || 0) };
     },
     enabled: Boolean(user),
-    // Pause background unread poll on /profile (Profile.tsx already polls every 15s and invalidates on read/send)
-    refetchInterval: isOnProfile ? false : 30_000,
+    // Pause background unread poll only on /support (Support.tsx polls every 15s and invalidates on read/send)
+    refetchInterval: isOnSupport ? false : 30_000,
     refetchIntervalInBackground: false,
     staleTime: 10_000,
   });
@@ -164,8 +164,18 @@ export function ProfileDropdown() {
             className="flex cursor-pointer items-center justify-between rounded-xl px-3 py-2 text-xs font-medium text-foreground outline-none transition-colors hover:bg-accent focus:bg-accent"
           >
             <span className="flex items-center gap-2">
+              <UserIcon className="h-4 w-4 text-primary" />
+              <span>Profile &amp; Settings</span>
+            </span>
+          </DropdownMenu.Item>
+
+          <DropdownMenu.Item
+            onSelect={() => navigate('/support')}
+            className="flex cursor-pointer items-center justify-between rounded-xl px-3 py-2 text-xs font-medium text-foreground outline-none transition-colors hover:bg-accent focus:bg-accent"
+          >
+            <span className="flex items-center gap-2">
               <LifeBuoy className="h-4 w-4 text-primary" />
-              <span>{user?.role === 'sysadmin' ? 'Profile & Support Inbox' : 'Profile & Support'}</span>
+              <span>{user?.role === 'sysadmin' ? 'Support Inbox' : 'Support Chat'}</span>
             </span>
             {unreadCount > 0 && (
               <span className="rounded-full bg-destructive px-1.5 py-0.5 text-[10px] font-bold text-white">

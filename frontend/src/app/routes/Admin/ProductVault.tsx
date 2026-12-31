@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useDebounce } from 'use-debounce';
 import {
   BASE_CATALOG,
   DEFAULT_CATALOG_RATES,
@@ -29,6 +30,7 @@ import API from '@/services/api';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
+import { SearchInput } from '@/components/ui/search-input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
@@ -85,6 +87,43 @@ const RATE_FIELDS: Array<{
   { key: 'ncInstallOver12Rate', label: 'NC Install Over 12\' ($/ft)', step: '1', hint: 'Default $120/ft' },
   { key: 'longDistanceDefaultRatePerSqft', label: 'Long-Distance Install Default ($/sq ft)', step: '1', hint: 'Default $16/sq ft' },
 ];
+
+type VaultTab = 'rates' | 'capri' | 'amalfi' | 'transoms' | 'docs' | 'history';
+
+const VAULT_TAB_LABELS: Record<VaultTab, string> = {
+  rates: 'Rates & Formulas',
+  capri: 'Capri Overrides',
+  amalfi: 'Amalfi Overrides',
+  transoms: 'Transoms',
+  docs: 'Product Docs',
+  history: 'Publish History',
+};
+
+const CAPRI_EXTRA_OVERRIDES = [
+  { section: 'locksetOverrides' as const, key: 'keylock', label: 'Keylock', base: 60 },
+  { section: 'locksetOverrides' as const, key: 'kicklock', label: 'Kicklock', base: 60 },
+  { section: 'locksetOverrides' as const, key: 'topbolt', label: 'Top Bolt', base: 70 },
+  { section: 'locksetOverrides' as const, key: 'petmesh', label: 'Pet Mesh', base: 110 },
+  { section: 'jambOverrides' as const, key: '150', label: 'Jamb 4 5/8" Wood', base: 150 },
+  { section: 'jambOverrides' as const, key: '200', label: 'Jamb 6 5/8" Wood', base: 200 },
+  { section: 'jambOverrides' as const, key: '180', label: 'Jamb 4 5/8" Vinyl', base: 180 },
+  { section: 'jambOverrides' as const, key: '250', label: 'Jamb 6 5/8" Vinyl', base: 250 },
+] as const;
+
+const AMALFI_EXTRA_OVERRIDES = [
+  { section: 'locksetOverrides' as const, key: 'multipoint', label: 'Multipoint Lock', base: 150 },
+  { section: 'locksetOverrides' as const, key: 'keylock', label: 'Keylock', base: 50 },
+  { section: 'locksetOverrides' as const, key: 'kicklock', label: 'Kicklock', base: 25 },
+  { section: 'locksetOverrides' as const, key: 'topbolt', label: 'Top Bolt', base: 25 },
+  { section: 'grillOverrides' as const, key: 'muntin', label: 'Grills: Muntin (flat)', base: undefined },
+  { section: 'grillOverrides' as const, key: 'georgian', label: 'Grills: Georgian (flat)', base: undefined },
+  { section: 'grillOverrides' as const, key: 'slimline', label: 'Grills: Slimline (flat)', base: undefined },
+  { section: 'grillOverrides' as const, key: 'sdl', label: 'Grills: SDL (flat)', base: undefined },
+] as const;
+
+const INSTALL_PANELS = ['2', '3', '4'] as const;
+const INSTALL_TYPES = ['retrofit', 'brick', 'stud'] as const;
+const DEPTH_OPTIONS = [5.875, 7.875] as const;
 
 function cleanEmptyPatch(patch: CatalogPatch): CatalogPatch {
   const next: CatalogPatch = {};
@@ -143,6 +182,9 @@ export default function ProductVault() {
   const [patch, setPatch] = useState<CatalogPatch>({});
   const [changeSummary, setChangeSummary] = useState('');
   const [localDirty, setLocalDirty] = useState(false);
+  const [activeTab, setActiveTab] = useState<VaultTab>('rates');
+  const [vaultSearch, setVaultSearch] = useState('');
+  const [debouncedVaultSearch] = useDebounce(vaultSearch, 180);
 
   // Series standard table filters
   const [capriDepthFilter, setCapriDepthFilter] = useState<5.875 | 7.875>(5.875);
@@ -407,7 +449,167 @@ export default function ProductVault() {
   const amalfiStdTable =
     amalfiDepthFilter === 7.875 ? BASE_CATALOG.amalfiStandardSizes7_875 : BASE_CATALOG.amalfiStandardSizes5_875;
 
-  const docsForSeries = (docsQuery.data?.docs || []).filter((d) => d.series === docSeries);
+  const q = debouncedVaultSearch.trim().toLowerCase();
+
+  const allCapriStdSizes = useMemo(
+    () =>
+      DEPTH_OPTIONS.flatMap((depth) => {
+        const table = depth === 7.875 ? BASE_CATALOG.capriStandardSizes7_875 : BASE_CATALOG.capriStandardSizes5_875;
+        return INSTALL_PANELS.flatMap((panel) =>
+          (table[panel] || []).map((sz) => ({
+            depth,
+            panel,
+            sz,
+            key: standardDoorPriceKey(sz.h, panel, sz.w, depth),
+            searchText: `${sz.label} ${sz.w} ${sz.h} ${sz.w}x${sz.h} ${panel}-panel ${depth === 5.875 ? '5 7/8' : '7 7/8'} capri`.toLowerCase(),
+          }))
+        );
+      }),
+    []
+  );
+
+  const allAmalfiStdSizes = useMemo(
+    () =>
+      DEPTH_OPTIONS.flatMap((depth) => {
+        const table = depth === 7.875 ? BASE_CATALOG.amalfiStandardSizes7_875 : BASE_CATALOG.amalfiStandardSizes5_875;
+        return INSTALL_PANELS.flatMap((panel) =>
+          (table[panel] || []).map((sz) => ({
+            depth,
+            panel,
+            sz,
+            key: standardDoorPriceKey(sz.h, panel, sz.w, depth),
+            searchText: `${sz.label} ${sz.w} ${sz.h} ${sz.w}x${sz.h} ${panel}-panel ${depth === 5.875 ? '5 7/8' : '7 7/8'} amalfi`.toLowerCase(),
+          }))
+        );
+      }),
+    []
+  );
+
+  const filteredRateFields = useMemo(
+    () =>
+      q
+        ? RATE_FIELDS.filter((f) => `${f.label} ${f.hint} ${f.key}`.toLowerCase().includes(q))
+        : RATE_FIELDS,
+    [q]
+  );
+
+  const filteredCapriSizes = useMemo(() => {
+    if (q) return allCapriStdSizes.filter((item) => item.searchText.includes(q));
+    return (capriStdTable[capriPanelFilter] || []).map((sz) => ({
+      depth: capriDepthFilter,
+      panel: capriPanelFilter,
+      sz,
+      key: standardDoorPriceKey(sz.h, capriPanelFilter, sz.w, capriDepthFilter),
+    }));
+  }, [q, allCapriStdSizes, capriStdTable, capriPanelFilter, capriDepthFilter]);
+
+  const filteredCapriInstalls = useMemo(
+    () =>
+      INSTALL_PANELS.flatMap((p) =>
+        INSTALL_TYPES.map((itype) => ({
+          p,
+          itype,
+          key: `${p}|${itype}`,
+          base: BASE_CATALOG.capriInstallPrices[p][itype],
+        }))
+      ).filter((item) => !q || `${item.p}p ${item.itype} install renovation capri`.toLowerCase().includes(q)),
+    [q]
+  );
+
+  const filteredCapriExtras = useMemo(
+    () =>
+      q
+        ? CAPRI_EXTRA_OVERRIDES.filter((item) => `${item.label} ${item.key} ${item.section}`.toLowerCase().includes(q))
+        : CAPRI_EXTRA_OVERRIDES,
+    [q]
+  );
+
+  const filteredAmalfiSizes = useMemo(() => {
+    if (q) return allAmalfiStdSizes.filter((item) => item.searchText.includes(q));
+    return (amalfiStdTable[amalfiPanelFilter] || []).map((sz) => ({
+      depth: amalfiDepthFilter,
+      panel: amalfiPanelFilter,
+      sz,
+      key: standardDoorPriceKey(sz.h, amalfiPanelFilter, sz.w, amalfiDepthFilter),
+    }));
+  }, [q, allAmalfiStdSizes, amalfiStdTable, amalfiPanelFilter, amalfiDepthFilter]);
+
+  const filteredAmalfiInstalls = useMemo(
+    () =>
+      INSTALL_PANELS.flatMap((p) =>
+        INSTALL_TYPES.map((itype) => ({
+          p,
+          itype,
+          key: `${p}|${itype}`,
+          base: BASE_CATALOG.amalfiInstallPrices[p][itype],
+        }))
+      ).filter((item) => !q || `${item.p}p ${item.itype} install renovation amalfi`.toLowerCase().includes(q)),
+    [q]
+  );
+
+  const filteredAmalfiExtras = useMemo(
+    () =>
+      q
+        ? AMALFI_EXTRA_OVERRIDES.filter((item) => `${item.label} ${item.key} ${item.section}`.toLowerCase().includes(q))
+        : AMALFI_EXTRA_OVERRIDES,
+    [q]
+  );
+
+  const filteredTransomEntries = useMemo(() => {
+    const entries = Object.entries(BASE_CATALOG.transomData);
+    if (!q) return entries;
+    return entries.filter(([sqftKey]) =>
+      `${sqftKey} sq ft sqft transom rectangular low-e 366 i89 triple privacy paint`.toLowerCase().includes(q)
+    );
+  }, [q]);
+
+  const allMatchingDocs = useMemo(() => {
+    const allDocs = docsQuery.data?.docs || [];
+    if (!q) return allDocs;
+    return allDocs.filter((d) =>
+      `${d.series} ${d.topic} ${d.title} ${d.contentMd} ${JSON.stringify(d.specsJson ?? {})}`
+        .toLowerCase()
+        .includes(q)
+    );
+  }, [docsQuery.data?.docs, q]);
+
+  const docsForSeries = q ? allMatchingDocs : (docsQuery.data?.docs || []).filter((d) => d.series === docSeries);
+
+  const filteredRevisions = useMemo(() => {
+    const revs = revisionsQuery.data?.revisions || [];
+    if (!q) return revs;
+    return revs.filter((rev) =>
+      `${rev.versionLabel} ${rev.status} ${rev.changeSummary || ''}`.toLowerCase().includes(q)
+    );
+  }, [revisionsQuery.data?.revisions, q]);
+
+  const tabMatchCounts: Record<VaultTab, number> = useMemo(
+    () => ({
+      rates: filteredRateFields.length,
+      capri: filteredCapriSizes.length + filteredCapriInstalls.length + filteredCapriExtras.length,
+      amalfi: filteredAmalfiSizes.length + filteredAmalfiInstalls.length + filteredAmalfiExtras.length,
+      transoms: filteredTransomEntries.length,
+      docs: allMatchingDocs.length,
+      history: filteredRevisions.length,
+    }),
+    [
+      filteredRateFields.length,
+      filteredCapriSizes.length,
+      filteredCapriInstalls.length,
+      filteredCapriExtras.length,
+      filteredAmalfiSizes.length,
+      filteredAmalfiInstalls.length,
+      filteredAmalfiExtras.length,
+      filteredTransomEntries.length,
+      allMatchingDocs.length,
+      filteredRevisions.length,
+    ]
+  );
+
+  const totalVaultMatches = Object.values(tabMatchCounts).reduce((sum, n) => sum + n, 0);
+  const otherTabsWithMatches = (Object.entries(tabMatchCounts) as Array<[VaultTab, number]>).filter(
+    ([tab, count]) => tab !== activeTab && count > 0
+  );
 
   if (draftQuery.isLoading) {
     return (
@@ -542,19 +744,102 @@ export default function ProductVault() {
       </div>
 
       {/* Main Editor Tabs */}
-      <Tabs defaultValue="rates" className="w-full min-w-0 space-y-4">
-        <TabsList className="grid grid-cols-2 sm:flex sm:flex-wrap w-full !h-auto gap-1.5 bg-muted/60 p-1.5 rounded-xl">
-          <TabsTrigger value="rates" className="text-xs sm:text-sm py-1.5">Rates &amp; Formulas</TabsTrigger>
-          <TabsTrigger value="capri" className="text-xs sm:text-sm py-1.5">Capri Overrides</TabsTrigger>
-          <TabsTrigger value="amalfi" className="text-xs sm:text-sm py-1.5">Amalfi Overrides</TabsTrigger>
-          <TabsTrigger value="transoms" className="text-xs sm:text-sm py-1.5">Transoms</TabsTrigger>
-          <TabsTrigger value="docs" className="text-xs sm:text-sm py-1.5">
-            <BookOpen className="h-3.5 w-3.5 mr-1" /> Product Docs
-          </TabsTrigger>
-          <TabsTrigger value="history" className="text-xs sm:text-sm py-1.5">
-            <History className="h-3.5 w-3.5 mr-1" /> Publish History
-          </TabsTrigger>
-        </TabsList>
+      <Tabs value={activeTab} onValueChange={(v) => setActiveTab(v as VaultTab)} className="w-full min-w-0 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <TabsList className="grid grid-cols-2 sm:flex sm:flex-wrap w-full lg:w-auto !h-auto gap-1.5 bg-muted/60 p-1.5 rounded-xl">
+            <TabsTrigger value="rates" className="text-xs sm:text-sm py-1.5 gap-1.5">
+              <span>Rates &amp; Formulas</span>
+              {q && (
+                <span className="rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-mono tabular-nums text-muted-foreground">
+                  {tabMatchCounts.rates}
+                </span>
+              )}
+            </TabsTrigger>
+            <TabsTrigger value="capri" className="text-xs sm:text-sm py-1.5 gap-1.5">
+              <span>Capri Overrides</span>
+              {q && (
+                <span className="rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-mono tabular-nums text-muted-foreground">
+                  {tabMatchCounts.capri}
+                </span>
+              )}
+            </TabsTrigger>
+            <TabsTrigger value="amalfi" className="text-xs sm:text-sm py-1.5 gap-1.5">
+              <span>Amalfi Overrides</span>
+              {q && (
+                <span className="rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-mono tabular-nums text-muted-foreground">
+                  {tabMatchCounts.amalfi}
+                </span>
+              )}
+            </TabsTrigger>
+            <TabsTrigger value="transoms" className="text-xs sm:text-sm py-1.5 gap-1.5">
+              <span>Transoms</span>
+              {q && (
+                <span className="rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-mono tabular-nums text-muted-foreground">
+                  {tabMatchCounts.transoms}
+                </span>
+              )}
+            </TabsTrigger>
+            <TabsTrigger value="docs" className="text-xs sm:text-sm py-1.5 gap-1.5">
+              <BookOpen className="h-3.5 w-3.5" />
+              <span>Product Docs</span>
+              {q && (
+                <span className="rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-mono tabular-nums text-muted-foreground">
+                  {tabMatchCounts.docs}
+                </span>
+              )}
+            </TabsTrigger>
+            <TabsTrigger value="history" className="text-xs sm:text-sm py-1.5 gap-1.5">
+              <History className="h-3.5 w-3.5" />
+              <span>Publish History</span>
+              {q && (
+                <span className="rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-mono tabular-nums text-muted-foreground">
+                  {tabMatchCounts.history}
+                </span>
+              )}
+            </TabsTrigger>
+          </TabsList>
+
+          <SearchInput
+            value={vaultSearch}
+            onChange={setVaultSearch}
+            placeholder="Search sizes, overrides, rates, or docs..."
+            collapsedWidth={230}
+            expandedWidth={330}
+            resultBadge={q ? totalVaultMatches : null}
+          />
+        </div>
+
+        {q && tabMatchCounts[activeTab] === 0 && (
+          <div className="rounded-2xl border border-dashed border-border bg-card p-5 text-center space-y-2.5">
+            <p className="text-sm font-semibold text-foreground">
+              No matches in {VAULT_TAB_LABELS[activeTab]} for &ldquo;{debouncedVaultSearch.trim()}&rdquo;
+            </p>
+            {otherTabsWithMatches.length > 0 ? (
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                <span className="text-xs text-muted-foreground">Matches found in:</span>
+                {otherTabsWithMatches.map(([tab, count]) => (
+                  <Button
+                    key={tab}
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setActiveTab(tab)}
+                    className="h-7 text-xs gap-1.5"
+                  >
+                    <span>{VAULT_TAB_LABELS[tab]}</span>
+                    <Badge variant="secondary" className="px-1.5 py-0 text-[10px] font-mono">
+                      {count}
+                    </Badge>
+                  </Button>
+                ))}
+              </div>
+            ) : (
+              <p className="text-xs text-muted-foreground">
+                Try searching by door dimensions (e.g. 71.5), hardware name, rate key, or documentation topic.
+              </p>
+            )}
+          </div>
+        )}
 
         {/* 1. RATES */}
         <TabsContent value="rates" className="min-w-0 w-full rounded-2xl border border-border bg-card p-4 sm:p-5 space-y-4">
@@ -574,7 +859,7 @@ export default function ProductVault() {
             )}
           </div>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-            {RATE_FIELDS.map((field) => {
+            {filteredRateFields.map((field) => {
               const currentVal = patch.rates?.[field.key];
               const isOverridden = currentVal !== undefined;
               return (
@@ -644,8 +929,7 @@ export default function ProductVault() {
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              {(capriStdTable[capriPanelFilter] || []).map((sz) => {
-                const key = standardDoorPriceKey(sz.h, capriPanelFilter, sz.w, capriDepthFilter);
+              {filteredCapriSizes.map(({ depth, panel, sz, key }) => {
                 const ov = patch.capri?.standardDoorPrices?.[key];
                 return (
                   <div
@@ -654,9 +938,16 @@ export default function ProductVault() {
                       ov !== undefined ? 'border-primary/50 bg-primary/5' : 'border-border bg-background'
                     }`}
                   >
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-semibold text-foreground">{sz.label}</span>
-                      <span className="font-mono text-[11px] text-muted-foreground">
+                    <div className="flex items-center justify-between text-xs gap-2">
+                      <span className="font-semibold text-foreground truncate">
+                        {sz.label}
+                        {q && (
+                          <span className="ml-1.5 text-[10px] font-normal text-muted-foreground">
+                            ({depth === 5.875 ? '5 7/8"' : '7 7/8"'} · {panel}P)
+                          </span>
+                        )}
+                      </span>
+                      <span className="font-mono text-[11px] text-muted-foreground shrink-0">
                         {sz.w}&quot;×{sz.h}&quot;
                       </span>
                     </div>
@@ -682,28 +973,24 @@ export default function ProductVault() {
             <div className="space-y-3 min-w-0">
               <h3 className="text-sm font-bold text-foreground">Renovation Installation (Raw List $)</h3>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                {(['2', '3', '4'] as const).flatMap((p) =>
-                  (['retrofit', 'brick', 'stud'] as const).map((itype) => {
-                    const key = `${p}|${itype}`;
-                    const base = BASE_CATALOG.capriInstallPrices[p][itype];
-                    const ov = patch.capri?.installOverrides?.[key];
-                    return (
-                      <div key={key} className="space-y-1">
-                        <Label className="text-[11px] text-muted-foreground capitalize">
-                          {p}P {itype}
-                        </Label>
-                        <Input
-                          type="number"
-                          min={0}
-                          value={ov ?? ''}
-                          placeholder={String(base)}
-                          onChange={(e) => setSeriesMapOverride('capri', 'installOverrides', key, e.target.value, base)}
-                          className="h-8 bg-background font-mono text-xs"
-                        />
-                      </div>
-                    );
-                  })
-                )}
+                {filteredCapriInstalls.map(({ p, itype, key, base }) => {
+                  const ov = patch.capri?.installOverrides?.[key];
+                  return (
+                    <div key={key} className="space-y-1">
+                      <Label className="text-[11px] text-muted-foreground capitalize">
+                        {p}P {itype}
+                      </Label>
+                      <Input
+                        type="number"
+                        min={0}
+                        value={ov ?? ''}
+                        placeholder={String(base)}
+                        onChange={(e) => setSeriesMapOverride('capri', 'installOverrides', key, e.target.value, base)}
+                        className="h-8 bg-background font-mono text-xs"
+                      />
+                    </div>
+                  );
+                })}
               </div>
             </div>
 
@@ -711,16 +998,7 @@ export default function ProductVault() {
             <div className="space-y-3">
               <h3 className="text-sm font-bold text-foreground">Hardware &amp; Jamb Overrides ($)</h3>
               <div className="grid grid-cols-2 gap-2.5">
-                {[
-                  { section: 'locksetOverrides' as const, key: 'keylock', label: 'Keylock', base: 60 },
-                  { section: 'locksetOverrides' as const, key: 'kicklock', label: 'Kicklock', base: 60 },
-                  { section: 'locksetOverrides' as const, key: 'topbolt', label: 'Top Bolt', base: 70 },
-                  { section: 'locksetOverrides' as const, key: 'petmesh', label: 'Pet Mesh', base: 110 },
-                  { section: 'jambOverrides' as const, key: '150', label: 'Jamb 4 5/8" Wood', base: 150 },
-                  { section: 'jambOverrides' as const, key: '200', label: 'Jamb 6 5/8" Wood', base: 200 },
-                  { section: 'jambOverrides' as const, key: '180', label: 'Jamb 4 5/8" Vinyl', base: 180 },
-                  { section: 'jambOverrides' as const, key: '250', label: 'Jamb 6 5/8" Vinyl', base: 250 },
-                ].map((item) => {
+                {filteredCapriExtras.map((item) => {
                   const ov = patch.capri?.[item.section]?.[item.key];
                   return (
                     <div key={`${item.section}-${item.key}`} className="space-y-1">
@@ -776,8 +1054,7 @@ export default function ProductVault() {
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-              {(amalfiStdTable[amalfiPanelFilter] || []).map((sz) => {
-                const key = standardDoorPriceKey(sz.h, amalfiPanelFilter, sz.w, amalfiDepthFilter);
+              {filteredAmalfiSizes.map(({ depth, panel, sz, key }) => {
                 const ov = patch.amalfi?.standardDoorPrices?.[key];
                 return (
                   <div
@@ -786,9 +1063,16 @@ export default function ProductVault() {
                       ov !== undefined ? 'border-primary/50 bg-primary/5' : 'border-border bg-background'
                     }`}
                   >
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-semibold text-foreground">{sz.label}</span>
-                      <span className="font-mono text-[11px] text-muted-foreground">
+                    <div className="flex items-center justify-between text-xs gap-2">
+                      <span className="font-semibold text-foreground truncate">
+                        {sz.label}
+                        {q && (
+                          <span className="ml-1.5 text-[10px] font-normal text-muted-foreground">
+                            ({depth === 5.875 ? '5 7/8"' : '7 7/8"'} · {panel}P)
+                          </span>
+                        )}
+                      </span>
+                      <span className="font-mono text-[11px] text-muted-foreground shrink-0">
                         {sz.w}&quot;×{sz.h}&quot;
                       </span>
                     </div>
@@ -813,44 +1097,31 @@ export default function ProductVault() {
             <div className="space-y-3 min-w-0">
               <h3 className="text-sm font-bold text-foreground">Renovation Installation (Raw List $)</h3>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                {(['2', '3', '4'] as const).flatMap((p) =>
-                  (['retrofit', 'brick', 'stud'] as const).map((itype) => {
-                    const key = `${p}|${itype}`;
-                    const base = BASE_CATALOG.amalfiInstallPrices[p][itype];
-                    const ov = patch.amalfi?.installOverrides?.[key];
-                    return (
-                      <div key={key} className="space-y-1">
-                        <Label className="text-[11px] text-muted-foreground capitalize">
-                          {p}P {itype}
-                        </Label>
-                        <Input
-                          type="number"
-                          min={0}
-                          value={ov ?? ''}
-                          placeholder={String(base)}
-                          onChange={(e) => setSeriesMapOverride('amalfi', 'installOverrides', key, e.target.value, base)}
-                          className="h-8 bg-background font-mono text-xs"
-                        />
-                      </div>
-                    );
-                  })
-                )}
+                {filteredAmalfiInstalls.map(({ p, itype, key, base }) => {
+                  const ov = patch.amalfi?.installOverrides?.[key];
+                  return (
+                    <div key={key} className="space-y-1">
+                      <Label className="text-[11px] text-muted-foreground capitalize">
+                        {p}P {itype}
+                      </Label>
+                      <Input
+                        type="number"
+                        min={0}
+                        value={ov ?? ''}
+                        placeholder={String(base)}
+                        onChange={(e) => setSeriesMapOverride('amalfi', 'installOverrides', key, e.target.value, base)}
+                        className="h-8 bg-background font-mono text-xs"
+                      />
+                    </div>
+                  );
+                })}
               </div>
             </div>
 
             <div className="space-y-3">
               <h3 className="text-sm font-bold text-foreground">Hardware &amp; Shared Grill Flat Overrides ($)</h3>
               <div className="grid grid-cols-2 gap-2.5">
-                {[
-                  { section: 'locksetOverrides' as const, key: 'multipoint', label: 'Multipoint Lock', base: 150 },
-                  { section: 'locksetOverrides' as const, key: 'keylock', label: 'Keylock', base: 50 },
-                  { section: 'locksetOverrides' as const, key: 'kicklock', label: 'Kicklock', base: 25 },
-                  { section: 'locksetOverrides' as const, key: 'topbolt', label: 'Top Bolt', base: 25 },
-                  { section: 'grillOverrides' as const, key: 'muntin', label: 'Grills: Muntin (flat)', base: undefined },
-                  { section: 'grillOverrides' as const, key: 'georgian', label: 'Grills: Georgian (flat)', base: undefined },
-                  { section: 'grillOverrides' as const, key: 'slimline', label: 'Grills: Slimline (flat)', base: undefined },
-                  { section: 'grillOverrides' as const, key: 'sdl', label: 'Grills: SDL (flat)', base: undefined },
-                ].map((item) => {
+                {filteredAmalfiExtras.map((item) => {
                   const ov = patch.amalfi?.[item.section]?.[item.key];
                   return (
                     <div key={`${item.section}-${item.key}`} className="space-y-1">
@@ -895,7 +1166,7 @@ export default function ProductVault() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
-                {Object.entries(BASE_CATALOG.transomData).map(([sqftKey, baseRow]) => {
+                {filteredTransomEntries.map(([sqftKey, baseRow]) => {
                   const ov = patch.transomOverrides?.[sqftKey];
                   const cols: Array<{
                     field: 'base' | 'lowE366' | 'i89' | 'triple' | 'privacy' | 'paintPerSide';
@@ -960,20 +1231,26 @@ export default function ProductVault() {
           <div className="grid grid-cols-1 md:grid-cols-[240px_1fr] gap-4 min-w-0">
             <div className="space-y-2 border border-border rounded-xl p-3 bg-muted/20 min-w-0">
               <div className="text-[11px] font-bold uppercase tracking-wider text-muted-foreground px-1">
-                {docSeries} Topics
+                {q ? `Matching Topics (${docsForSeries.length})` : `${docSeries} Topics`}
               </div>
               {docsForSeries.map((d) => (
                 <button
                   key={d.id}
                   type="button"
-                  onClick={() => setDocTopic(d.topic)}
+                  onClick={() => {
+                    setDocSeries(d.series);
+                    setDocTopic(d.topic);
+                  }}
                   className={`w-full rounded-lg px-3 py-2 text-left text-xs font-medium transition-colors cursor-pointer ${
-                    docTopic === d.topic
+                    docTopic === d.topic && docSeries === d.series
                       ? 'bg-primary text-primary-foreground'
                       : 'hover:bg-accent text-foreground'
                   }`}
                 >
-                  <div className="font-semibold">{d.topic}</div>
+                  <div className="font-semibold flex items-center justify-between gap-1">
+                    <span className="truncate">{d.topic}</span>
+                    {q && <span className="text-[10px] opacity-75 shrink-0">{d.series}</span>}
+                  </div>
                   <div className="truncate opacity-80 text-[11px]">{d.title}</div>
                 </button>
               ))}
@@ -1072,7 +1349,7 @@ export default function ProductVault() {
           <div className="space-y-2 border-t border-border pt-4">
             <h3 className="text-sm font-bold text-foreground">Monotonic Revision Log</h3>
             <div className="divide-y divide-border rounded-xl border border-border overflow-hidden">
-              {(revisionsQuery.data?.revisions || []).map((rev) => (
+              {filteredRevisions.map((rev) => (
                 <div key={rev.version} className="flex flex-wrap items-center justify-between gap-3 p-3.5 bg-background">
                   <div className="space-y-0.5 min-w-0">
                     <div className="flex items-center gap-2">

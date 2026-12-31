@@ -5,6 +5,7 @@ import { useDebounce } from 'use-debounce';
 import { Empty, EmptyMedia, EmptyTitle, EmptyDescription } from '@/components/ui/empty';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { SearchInput } from '@/components/ui/search-input';
 import {
     Plus,
     FileText,
@@ -22,7 +23,6 @@ import {
     LayoutGrid,
     List,
     SlidersHorizontal,
-    Search,
     X,
     Copy,
     MoreVertical,
@@ -356,29 +356,18 @@ export default function Dashboard() {
                 </div>
             </div>
 
-            {/* Search + Animated Filter Disclosure Popover */}
-            <div className="flex flex-wrap items-center gap-3">
-                <div className="relative flex-1 min-w-[240px]">
-                    <Search className="absolute left-3.5 top-3 h-4 w-4 text-muted-foreground" />
-                    <Input
-                        value={searchTerm}
-                        onChange={(e) => {
-                            setSearchTerm(e.target.value);
-                            setCurrentPage(1);
-                        }}
-                        placeholder="Search by quote name, customer, email, or #ID..."
-                        className="pl-10 pr-9 h-10 bg-card border-border text-foreground rounded-xl"
-                    />
-                    {searchTerm && (
-                        <button
-                            type="button"
-                            onClick={() => setSearchTerm('')}
-                            className="absolute right-3 top-3 text-muted-foreground hover:text-foreground cursor-pointer"
-                        >
-                            <X className="w-4 h-4" />
-                        </button>
-                    )}
-                </div>
+            {/* Compact Search + Animated Filter Disclosure Popover */}
+            <div className="flex flex-wrap items-center gap-2.5">
+                <SearchInput
+                    value={searchTerm}
+                    onChange={(next) => {
+                        setSearchTerm(next);
+                        setCurrentPage(1);
+                    }}
+                    placeholder="Search quote, customer, email, or #ID..."
+                    collapsedWidth={260}
+                    expandedWidth={380}
+                />
 
                 {/* VioraUI Filter-Disclosure Pattern built on Radix Popover */}
                 <Popover.Root>

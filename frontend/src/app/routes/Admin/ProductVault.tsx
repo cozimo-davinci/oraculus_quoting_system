@@ -1368,10 +1368,16 @@ export default function ProductVault() {
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
+              {q && (
+                <Badge variant="secondary" className="text-[10px]">
+                  Searching all series
+                </Badge>
+              )}
               {(['Capri', 'Amalfi'] as const).map((s) => (
                 <Button
                   key={s}
                   size="sm"
+                  disabled={Boolean(q)}
                   variant={docSeries === s ? 'default' : 'outline'}
                   onClick={() => {
                     setDocSeries(s);

@@ -9,9 +9,7 @@ import {
   ChevronDown,
   ChevronUp,
   Crown,
-  FileText,
   FolderOpen,
-  Image as ImageIcon,
   Inbox,
   Loader2,
   MessageSquare,
@@ -24,7 +22,6 @@ import {
   Shield,
   Square,
   User as UserIcon,
-  Volume2,
   X,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -50,6 +47,11 @@ import {
   type SupportMessageItem,
 } from '@/components/support/SupportMessageBubble';
 import { SupportSharedMediaDialog } from '@/components/support/SupportSharedMediaDialog';
+import { SupportFileCard } from '@/components/support/SupportFileCard';
+import {
+  SupportAttachmentPreviewModal,
+  type SupportPreviewableAttachment,
+} from '@/components/support/SupportAttachmentPreviewModal';
 import {
   deletePendingSupportAttachment,
   formatBytes,
@@ -174,13 +176,34 @@ export default function Support() {
     typeof document === 'undefined' ? true : document.visibilityState === 'visible'
   );
 
-  // In-chat search & Shared Media modal
+  // In-chat search, Shared Media modal, and Lightbox/Document Preview modal
   const [showInChatSearch, setShowInChatSearch] = useState(false);
   const [inChatQuery, setInChatQuery] = useState('');
   const [debouncedInChatQuery] = useDebounce(inChatQuery, 250);
   const [searchMatchIdx, setSearchMatchIdx] = useState(0);
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
   const [showSharedMedia, setShowSharedMedia] = useState(false);
+  const [previewModal, setPreviewModal] = useState<{
+    open: boolean;
+    items: SupportPreviewableAttachment[];
+    index: number;
+  }>({ open: false, items: [], index: 0 });
+  const pendingPreviewsRef = useRef<UploadedSupportAttachment[]>([]);
+  pendingPreviewsRef.current = pendingAttachments;
+
+  const openAttachmentPreview = useCallback(
+    (items: SupportPreviewableAttachment[], startIndex: number) => {
+      if (items.length === 0) return;
+      setPreviewModal({ open: true, items, index: startIndex });
+    },
+    []
+  );
+
+  const revokeAttachmentPreviews = useCallback((list: UploadedSupportAttachment[]) => {
+    for (const att of list) {
+      if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
+    }
+  }, []);
 
   // Translations map (ephemeral UI toggle + server cached)
   const [translations, setTranslations] = useState<Record<string, MessageTranslationState>>({});
@@ -269,13 +292,14 @@ export default function Support() {
       setOlderCursor(data?.nextCursor ?? null);
       setHasMoreOlder(Boolean(data?.hasMore));
       setReplyTo(null);
+      revokeAttachmentPreviews(pendingPreviewsRef.current);
       setPendingAttachments([]);
       setInChatQuery('');
       setShowInChatSearch(false);
       lastLatestMsgIdRef.current = null;
       forceScrollBottomRef.current = true;
     }
-  }, [activeThreadId, data?.hasMore, data?.nextCursor, stopRecording]);
+  }, [activeThreadId, data?.hasMore, data?.nextCursor, stopRecording, revokeAttachmentPreviews]);
 
   // If older paginated messages have been held >45 min, reset older pages so expired 1h signed URLs are not left broken
   useEffect(() => {
@@ -396,8 +420,9 @@ export default function Support() {
   useEffect(() => {
     return () => {
       stopRecording(true);
+      revokeAttachmentPreviews(pendingPreviewsRef.current);
     };
-  }, [stopRecording]);
+  }, [stopRecording, revokeAttachmentPreviews]);
 
   const handleLoadOlder = async () => {
     if (!activeThreadId || !olderCursor || isLoadingOlder) return;
@@ -434,6 +459,7 @@ export default function Support() {
       forceScrollBottomRef.current = true;
       setDraftBody('');
       setReplyTo(null);
+      revokeAttachmentPreviews(pendingPreviewsRef.current);
       setPendingAttachments([]);
       queryClient.invalidateQueries({ queryKey: ['support', 'messages'] });
       queryClient.invalidateQueries({ queryKey: ['support', 'unread-count'] });
@@ -485,6 +511,7 @@ export default function Support() {
             threadUserId: isSysAdmin && targetThread ? targetThread : undefined,
           });
           if (activeThreadRef.current !== targetThread) {
+            if (uploaded.previewUrl) URL.revokeObjectURL(uploaded.previewUrl);
             void deletePendingSupportAttachment(uploaded.attachmentId);
             continue;
           }
@@ -1154,6 +1181,7 @@ export default function Support() {
                       onTranslate={handleTranslateMessage}
                       onToggleTranslationVisibility={handleToggleTranslation}
                       onJumpToMessage={scrollToMessage}
+                      onPreviewAttachments={openAttachmentPreview}
                     />
                   ))
                 )}
@@ -1184,38 +1212,44 @@ export default function Support() {
                   )}
 
                   {pendingAttachments.length > 0 && (
-                    <div className="flex flex-wrap gap-2 px-4 pt-2.5 pb-2 border-b border-border/50 bg-muted/20">
-                      {pendingAttachments.map((att) => (
-                        <div
-                          key={att.attachmentId}
-                          className="inline-flex items-center gap-1.5 rounded-xl border border-border bg-card px-2.5 py-1 text-xs max-w-[220px]"
-                        >
-                          {att.kind === 'image' ? (
-                            <ImageIcon className="h-3.5 w-3.5 text-primary shrink-0" />
-                          ) : att.kind === 'audio' ? (
-                            <Volume2 className="h-3.5 w-3.5 text-primary shrink-0" />
-                          ) : (
-                            <FileText className="h-3.5 w-3.5 text-primary shrink-0" />
-                          )}
-                          <span className="truncate font-medium text-foreground">{att.fileName}</span>
-                          <span className="text-[10px] text-muted-foreground shrink-0">
-                            ({formatBytes(att.sizeBytes)})
-                          </span>
-                          <button
-                            type="button"
-                            onClick={() => {
+                    <div className="flex flex-wrap gap-2.5 px-4 pt-3 pb-2.5 border-b border-border/50 bg-muted/20">
+                      {pendingAttachments.map((att) => {
+                        const pendingPreviewables: SupportPreviewableAttachment[] = pendingAttachments
+                          .filter((item) => item.kind !== 'audio' && Boolean(item.previewUrl))
+                          .map((item) => ({
+                            id: item.attachmentId,
+                            fileName: item.fileName,
+                            mimeType: item.mimeType,
+                            kind: item.kind,
+                            sizeBytes: item.sizeBytes,
+                            signedUrl: item.previewUrl ?? null,
+                          }));
+                        const previewIdx = pendingPreviewables.findIndex(
+                          (item) => item.id === att.attachmentId
+                        );
+                        return (
+                          <SupportFileCard
+                            key={att.attachmentId}
+                            fileName={att.fileName}
+                            mimeType={att.mimeType}
+                            sizeBytes={att.sizeBytes}
+                            thumbnailUrl={att.kind === 'image' ? att.previewUrl : null}
+                            variant="composer"
+                            onPreview={
+                              previewIdx >= 0
+                                ? () => openAttachmentPreview(pendingPreviewables, previewIdx)
+                                : undefined
+                            }
+                            onRemove={() => {
+                              if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
                               setPendingAttachments((prev) =>
                                 prev.filter((item) => item.attachmentId !== att.attachmentId)
                               );
                               void deletePendingSupportAttachment(att.attachmentId);
                             }}
-                            className="text-muted-foreground hover:text-destructive cursor-pointer shrink-0"
-                            aria-label={`Remove ${att.fileName}`}
-                          >
-                            <X className="h-3 w-3" />
-                          </button>
-                        </div>
-                      ))}
+                          />
+                        );
+                      })}
                     </div>
                   )}
 
@@ -1341,6 +1375,14 @@ export default function Support() {
         onOpenChange={setShowSharedMedia}
         threadUserId={activeThreadId}
         threadTitle={activeThreadTitle}
+        onPreviewAttachments={openAttachmentPreview}
+      />
+
+      <SupportAttachmentPreviewModal
+        open={previewModal.open}
+        onOpenChange={(open) => setPreviewModal((prev) => ({ ...prev, open }))}
+        items={previewModal.items}
+        initialIndex={previewModal.index}
       />
 
       <AlertDialog

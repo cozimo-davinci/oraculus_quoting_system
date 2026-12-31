@@ -32,6 +32,8 @@ export interface UploadedSupportAttachment {
   durationSec?: number | null;
   compressed?: boolean;
   originalBytes?: number;
+  /** Local object URL for instant client-side preview before sending (caller must revoke) */
+  previewUrl?: string | null;
 }
 
 export function formatBytes(bytes: number): string {
@@ -230,15 +232,22 @@ export async function uploadSupportAttachment(
     throw new Error(`Upload failed (HTTP ${putRes.status}). Please try again.`);
   }
 
+  const kind = inferKindFromMime(prepared.mimeType);
+  const previewUrl =
+    kind === 'image' || kind === 'pdf'
+      ? URL.createObjectURL(prepared.file)
+      : null;
+
   return {
     attachmentId,
     fileName: prepared.file.name,
     mimeType: prepared.mimeType,
-    kind: inferKindFromMime(prepared.mimeType),
+    kind,
     sizeBytes: prepared.finalBytes,
     durationSec: opts.durationSec ?? null,
     compressed: prepared.compressed,
     originalBytes: prepared.originalBytes,
+    previewUrl,
   };
 }
 

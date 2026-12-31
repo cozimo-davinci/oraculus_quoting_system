@@ -5,8 +5,7 @@ import {
   CheckCheck,
   Copy,
   Edit3,
-  ExternalLink,
-  FileText,
+  Expand,
   Languages,
   Loader2,
   MoreHorizontal,
@@ -25,7 +24,9 @@ import {
 import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { VoiceNote } from '@/components/ui/viora/voice-note';
-import { formatBytes } from '@/lib/supportUpload';
+import { SupportFileCard } from '@/components/support/SupportFileCard';
+import type { SupportPreviewableAttachment } from '@/components/support/SupportAttachmentPreviewModal';
+import { getFileTypeMeta } from '@/lib/fileTypeMeta';
 import { SUPPORTED_LANGUAGES, getLanguageLabel } from '@/constants/languages';
 import { cn } from '@/lib/utils';
 
@@ -89,6 +90,7 @@ interface SupportMessageBubbleProps {
   onTranslate: (messageId: string, targetLang: string) => Promise<void>;
   onToggleTranslationVisibility: (messageId: string) => void;
   onJumpToMessage?: (messageId: string) => void;
+  onPreviewAttachments?: (items: SupportPreviewableAttachment[], startIndex: number) => void;
 }
 
 export function SupportMessageBubble({
@@ -105,6 +107,7 @@ export function SupportMessageBubble({
   onTranslate,
   onToggleTranslationVisibility,
   onJumpToMessage,
+  onPreviewAttachments,
 }: SupportMessageBubbleProps) {
   const [isEditing, setIsEditing] = useState(false);
   const [editDraft, setEditDraft] = useState(message.body);
@@ -116,7 +119,21 @@ export function SupportMessageBubble({
   const isDeleted = Boolean(message.deleted_at);
   const canEdit = isMine && !isDeleted && message.body.trim().length > 0;
   const canDelete = (isMine || canModerateDelete) && !isDeleted;
-  const hasAudio = message.attachments.some((a) => a.kind === 'audio');
+  const imageAttachments = message.attachments.filter((a) => a.kind === 'image');
+  const fileAttachments = message.attachments.filter((a) => a.kind !== 'image' && a.kind !== 'audio');
+  const audioAttachments = message.attachments.filter((a) => a.kind === 'audio');
+  const previewableAttachments: SupportPreviewableAttachment[] = [
+    ...imageAttachments,
+    ...fileAttachments,
+  ].map((a) => ({
+    id: a.id,
+    fileName: a.fileName,
+    mimeType: a.mimeType,
+    kind: a.kind,
+    sizeBytes: a.sizeBytes,
+    signedUrl: a.signedUrl,
+  }));
+  const hasAudio = audioAttachments.length > 0;
   const canTranslate = !isDeleted && (message.body.trim().length > 0 || hasAudio);
 
   const handleCopy = async () => {
@@ -250,93 +267,135 @@ export function SupportMessageBubble({
             </div>
           ) : (
             <>
-              {/* Attachments */}
-              {message.attachments.length > 0 && (
-                <div className="space-y-2">
-                  {message.attachments.map((att) => {
-                    if (att.kind === 'image') {
-                      if (!att.signedUrl) {
-                        return (
-                          <div
-                            key={att.id}
-                            className="rounded-xl border border-black/10 dark:border-white/10 px-3 py-2 text-xs opacity-75"
-                          >
-                            Image unavailable ({att.fileName})
-                          </div>
-                        );
-                      }
+              {/* Attachments (grouped tightly: images gallery, rounded-square file cards, voice notes) */}
+              {imageAttachments.length > 0 && (
+                imageAttachments.length === 1 ? (
+                  (() => {
+                    const img = imageAttachments[0];
+                    const meta = getFileTypeMeta(img.fileName, img.mimeType);
+                    if (!img.signedUrl) {
                       return (
-                        <a
-                          key={att.id}
-                          href={att.signedUrl}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="block overflow-hidden rounded-xl border border-black/10 dark:border-white/10"
-                        >
-                          <img
-                            src={att.signedUrl}
-                            alt={att.fileName}
-                            loading="lazy"
-                            className="max-h-64 w-auto max-w-full rounded-xl object-cover"
-                          />
-                        </a>
-                      );
-                    }
-                    if (att.kind === 'audio') {
-                      return (
-                        <div key={att.id} className="text-foreground">
-                          <VoiceNote
-                            messageId={message.id}
-                            audioSrc={att.signedUrl}
-                            durationSec={att.durationSec}
-                            transcript={att.transcriptText}
-                          />
-                        </div>
-                      );
-                    }
-                    if (!att.signedUrl) {
-                      return (
-                        <div
-                          key={att.id}
-                          className={cn(
-                            'flex items-center gap-2 rounded-xl border px-3 py-2 text-xs opacity-75',
-                            isMine
-                              ? 'border-white/20 bg-black/15 text-user-bubble-foreground'
-                              : 'border-border bg-muted/40 text-muted-foreground'
-                          )}
-                        >
-                          <FileText className="h-4 w-4 shrink-0" />
-                          <div className="min-w-0">
-                            <div className="truncate font-semibold">{att.fileName}</div>
-                            <div className="text-[10px] opacity-80">{formatBytes(att.sizeBytes)} · Unavailable</div>
-                          </div>
+                        <div className="w-fit rounded-xl border border-black/10 dark:border-white/10 bg-black/5 px-3 py-2 text-xs opacity-75">
+                          Image unavailable ({img.fileName})
                         </div>
                       );
                     }
                     return (
-                      <a
-                        key={att.id}
-                        href={att.signedUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className={cn(
-                          'flex items-center justify-between gap-2.5 rounded-xl border px-3 py-2 text-xs transition-colors',
-                          isMine
-                            ? 'border-white/20 bg-black/15 hover:bg-black/25 text-user-bubble-foreground'
-                            : 'border-border bg-background hover:bg-accent/60 text-foreground'
-                        )}
+                      <button
+                        type="button"
+                        onClick={() => onPreviewAttachments?.(previewableAttachments, 0)}
+                        title={`Preview ${img.fileName}`}
+                        className="group/img relative block w-fit max-w-full overflow-hidden rounded-xl border border-black/10 dark:border-white/15 bg-black/5 shadow-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <FileText className="h-4 w-4 shrink-0" />
-                          <div className="min-w-0">
-                            <div className="truncate font-semibold">{att.fileName}</div>
-                            <div className="text-[10px] opacity-75">{formatBytes(att.sizeBytes)}</div>
-                          </div>
-                        </div>
-                        <ExternalLink className="h-3.5 w-3.5 shrink-0 opacity-75" />
-                      </a>
+                        <img
+                          src={img.signedUrl}
+                          alt={img.fileName}
+                          loading="lazy"
+                          className="block max-h-72 w-auto max-w-full object-contain transition-transform duration-200 group-hover/img:scale-[1.015]"
+                        />
+                        <span
+                          className={cn(
+                            'pointer-events-none absolute bottom-1.5 left-1.5 rounded-md px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase shadow-xs opacity-90',
+                            meta.badgeClass
+                          )}
+                        >
+                          {meta.badge}
+                        </span>
+                        <span className="pointer-events-none absolute top-2 right-2 flex h-6 w-6 items-center justify-center rounded-full bg-black/55 text-white opacity-0 transition-opacity group-hover/img:opacity-100">
+                          <Expand className="h-3.5 w-3.5" />
+                        </span>
+                      </button>
                     );
-                  })}
+                  })()
+                ) : (
+                  <div className="grid grid-cols-2 gap-1.5 w-full max-w-[340px]">
+                    {imageAttachments.map((img, idx) => {
+                      const meta = getFileTypeMeta(img.fileName, img.mimeType);
+                      const spanWide = imageAttachments.length === 3 && idx === 0;
+                      if (!img.signedUrl) {
+                        return (
+                          <div
+                            key={img.id}
+                            className={cn(
+                              'flex items-center justify-center rounded-xl border border-black/10 dark:border-white/15 bg-black/5 px-2 text-center text-[11px] opacity-75',
+                              spanWide ? 'col-span-2 aspect-[16/10]' : 'aspect-square'
+                            )}
+                          >
+                            Image unavailable
+                          </div>
+                        );
+                      }
+                      return (
+                        <button
+                          key={img.id}
+                          type="button"
+                          onClick={() => onPreviewAttachments?.(previewableAttachments, idx)}
+                          title={`Preview ${img.fileName}`}
+                          className={cn(
+                            'group/img relative overflow-hidden rounded-xl border border-black/10 dark:border-white/15 bg-black/5 cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
+                            spanWide ? 'col-span-2 aspect-[16/10]' : 'aspect-square'
+                          )}
+                        >
+                          <img
+                            src={img.signedUrl}
+                            alt={img.fileName}
+                            loading="lazy"
+                            className="h-full w-full object-cover transition-transform duration-200 group-hover/img:scale-105"
+                          />
+                          <span
+                            className={cn(
+                              'pointer-events-none absolute bottom-1.5 left-1.5 rounded-md px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase shadow-xs opacity-90',
+                              meta.badgeClass
+                            )}
+                          >
+                            {meta.badge}
+                          </span>
+                          <span className="pointer-events-none absolute top-1.5 right-1.5 flex h-6 w-6 items-center justify-center rounded-full bg-black/55 text-white opacity-0 transition-opacity group-hover/img:opacity-100">
+                            <Expand className="h-3 w-3" />
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )
+              )}
+
+              {fileAttachments.length > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  {fileAttachments.map((att, idx) => (
+                    <SupportFileCard
+                      key={att.id}
+                      fileName={att.fileName}
+                      mimeType={att.mimeType}
+                      sizeBytes={att.sizeBytes}
+                      variant={isMine ? 'bubble-mine' : 'bubble-other'}
+                      disabled={!att.signedUrl}
+                      onPreview={
+                        att.signedUrl
+                          ? () =>
+                              onPreviewAttachments?.(
+                                previewableAttachments,
+                                imageAttachments.length + idx
+                              )
+                          : undefined
+                      }
+                    />
+                  ))}
+                </div>
+              )}
+
+              {audioAttachments.length > 0 && (
+                <div className="space-y-2">
+                  {audioAttachments.map((att) => (
+                    <div key={att.id} className="text-foreground">
+                      <VoiceNote
+                        messageId={message.id}
+                        audioSrc={att.signedUrl}
+                        durationSec={att.durationSec}
+                        transcript={att.transcriptText}
+                      />
+                    </div>
+                  ))}
                 </div>
               )}
 

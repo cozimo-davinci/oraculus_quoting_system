@@ -1015,7 +1015,7 @@ export function AiChatPanel({
                   <div
                     className={`rounded-2xl px-4 py-3 text-sm leading-relaxed shadow-2xs ${
                       isUser
-                        ? 'bg-user-bubble text-user-bubble-foreground rounded-br-sm'
+                        ? 'bg-user-bubble text-user-bubble-foreground border border-user-bubble-border rounded-br-sm'
                         : 'bg-card text-card-foreground border border-border rounded-bl-sm'
                     }`}
                   >

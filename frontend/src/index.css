@@ -56,6 +56,7 @@
   --color-ring: var(--ring);
   --color-user-bubble: var(--user-bubble);
   --color-user-bubble-foreground: var(--user-bubble-foreground);
+  --color-user-bubble-border: var(--user-bubble-border);
   --color-chart-1: var(--chart-1);
   --color-chart-2: var(--chart-2);
   --color-chart-3: var(--chart-3);
@@ -92,8 +93,9 @@
   --border: #E5E2DC;
   --input: #E5E2DC;
   --ring: #1F4E5A;
-  --user-bubble: #F5D5C6;
-  --user-bubble-foreground: #1C1917;
+  --user-bubble: #DFECEF;
+  --user-bubble-foreground: #142B32;
+  --user-bubble-border: #C5DCE2;
 
   --chart-1: #1F4E5A;
   --chart-2: #D97757;
@@ -139,8 +141,9 @@
   --border: #2F2D2A;
   --input: #2F2D2A;
   --ring: #7CC4D8;
-  --user-bubble: #3D2B24;
-  --user-bubble-foreground: #F3F1EC;
+  --user-bubble: #1B3B44;
+  --user-bubble-foreground: #EEF6F8;
+  --user-bubble-border: #2A5764;
 
   --chart-1: #7CC4D8;
   --chart-2: #E59876;

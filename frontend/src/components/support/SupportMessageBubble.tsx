@@ -219,7 +219,7 @@ export function SupportMessageBubble({
             isDeleted
               ? 'bg-muted/50 border border-dashed border-border text-muted-foreground italic'
               : isMine
-                ? 'bg-user-bubble text-user-bubble-foreground rounded-br-sm'
+                ? 'bg-user-bubble text-user-bubble-foreground border border-user-bubble-border rounded-br-sm'
                 : 'bg-card border border-border text-foreground rounded-bl-sm'
           )}
         >
@@ -231,7 +231,7 @@ export function SupportMessageBubble({
               className={cn(
                 'block w-full rounded-lg border-l-2 px-2.5 py-1.5 text-left text-xs transition-opacity hover:opacity-90 cursor-pointer',
                 isMine
-                  ? 'border-l-primary-foreground/70 bg-black/15 text-user-bubble-foreground/90'
+                  ? 'border-l-primary bg-primary/10 dark:bg-black/25 text-user-bubble-foreground/90'
                   : 'border-l-primary bg-muted/70 text-muted-foreground'
               )}
             >

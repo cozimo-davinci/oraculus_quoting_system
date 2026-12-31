@@ -46,8 +46,8 @@ export interface HydratedQuoteResponse {
 const QUOTE_SUMMARY_COLUMNS =
   'id, user_id, created_by, assigned_to, series, status, quote_name, customer_name, email, phone, address, city, province, postal_code, notes, total, saved_total, catalog_version, version, option_count, created_at, updated_at';
 
-/** Server-only selection for listQuotes so we can derive compact product_previews and strip raw JSONB before sending. */
-const QUOTE_LIST_SELECT_COLUMNS = `${QUOTE_SUMMARY_COLUMNS}, options, config`;
+/** Uses pre-projected compact trigger-maintained columns (~800B/row) so listQuotes never transfers full options/config JSONB. */
+const QUOTE_LIST_SELECT_COLUMNS = `${QUOTE_SUMMARY_COLUMNS}, preview_options, series_list`;
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ISO_DATE_REGEX = /^\d{4}-\d{2}-\d{2}$/;
@@ -274,7 +274,7 @@ export const QuoteService = {
       }
     }
 
-    const { data, error, count } = await query;
+    const [{ data, error, count }, activeCatalog] = await Promise.all([query, getActiveCatalog(env)]);
     if (error) throw error;
 
     const durationMs = Date.now() - startedAt;
@@ -304,11 +304,13 @@ export const QuoteService = {
     const enriched = rows.map((r) => {
       const createdBy = String(r.created_by || r.user_id || '');
       const assignedTo = String(r.assigned_to || r.user_id || '');
-      const productPreviews = extractQuoteProductPreviews(r, 4);
-      const seriesList = extractQuoteSeriesList(r);
-      const { options: _rawOptions, config: _rawConfig, ...summaryRow } = r;
-      void _rawOptions;
-      void _rawConfig;
+      const { preview_options: rawPreviewOptions, series_list: rawSeriesList, ...summaryRow } = r;
+      const syntheticRow = { ...summaryRow, options: rawPreviewOptions };
+      const productPreviews = extractQuoteProductPreviews(syntheticRow, 4);
+      const seriesList =
+        Array.isArray(rawSeriesList) && rawSeriesList.length > 0
+          ? (rawSeriesList as string[])
+          : extractQuoteSeriesList(syntheticRow);
       return {
         ...summaryRow,
         created_by_name: nameMap.get(createdBy) ?? null,
@@ -319,8 +321,6 @@ export const QuoteService = {
         product_previews: productPreviews,
       };
     });
-
-    const activeCatalog = await getActiveCatalog(env);
 
     return {
       quotes: enriched,

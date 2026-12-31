@@ -210,7 +210,7 @@ export default function Dashboard() {
     const quotesQuery = useQuery({
         queryKey: quotesQueryKey,
         placeholderData: keepPreviousData,
-        staleTime: 15_000,
+        staleTime: 30_000,
         queryFn: async ({ signal }) => {
             const response = await API.get('/quotes', {
                 signal,

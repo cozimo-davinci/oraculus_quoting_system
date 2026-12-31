@@ -18,6 +18,7 @@ import {
   discardVaultDraft,
   getActiveCatalogRecord,
   getDraftAndPublished,
+  getVaultBootstrap,
   listVaultDocs,
   listVaultRevisions,
   publishVaultDraft,
@@ -73,6 +74,22 @@ catalogPublicRoutes.get('/docs', async (c) => {
 // ── SysAdmin Product Vault Editor Routes ──────────────────────────────
 export const adminVaultRoutes = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 adminVaultRoutes.use('*', requireAuth, requireSysAdmin);
+
+// GET /api/admin/vault/bootstrap — single round-trip loader for Product Vault (published + draft + revisions + docs)
+adminVaultRoutes.get('/bootstrap', async (c) => {
+  try {
+    const res = await getVaultBootstrap(c.env);
+    c.header('Cache-Control', 'no-store');
+    return c.json(res);
+  } catch (err) {
+    logJson('error', {
+      requestId: c.get('requestId'),
+      event: 'vault_bootstrap_error',
+      message: (err as Error).message,
+    });
+    return c.json({ error: 'Failed to load Product Vault' }, 500);
+  }
+});
 
 // GET /api/admin/vault/draft
 adminVaultRoutes.get('/draft', async (c) => {

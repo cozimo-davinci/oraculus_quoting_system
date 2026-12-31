@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { useDebounce } from 'use-debounce';
 import {
   BASE_CATALOG,
@@ -284,39 +284,31 @@ export default function ProductVault() {
   const [rollbackTarget, setRollbackTarget] = useState<CatalogRevisionRecord | null>(null);
   const [confirmAction, setConfirmAction] = useState<'publish' | 'discard' | null>(null);
 
-  const draftQuery = useQuery<{ published: CatalogRevisionRecord; draft: CatalogRevisionRecord | null }>({
-    queryKey: ['vault', 'draft'],
+  interface VaultBootstrapResponse {
+    published: CatalogRevisionRecord;
+    draft: CatalogRevisionRecord | null;
+    revisions: CatalogRevisionRecord[];
+    docs: ProductVaultDocRecord[];
+  }
+
+  const vaultQuery = useQuery<VaultBootstrapResponse>({
+    queryKey: ['vault', 'bootstrap'],
+    staleTime: 60_000,
+    placeholderData: keepPreviousData,
     refetchOnWindowFocus: false,
     queryFn: async () => {
-      const { data } = await API.get('/admin/vault/draft');
-      return data;
+      const { data } = await API.get('/admin/vault/bootstrap');
+      return data as VaultBootstrapResponse;
     },
   });
 
-  const revisionsQuery = useQuery<{ revisions: CatalogRevisionRecord[] }>({
-    queryKey: ['vault', 'revisions'],
-    queryFn: async () => {
-      const { data } = await API.get('/admin/vault/revisions');
-      return data;
-    },
-  });
-
-  const docsQuery = useQuery<{ docs: ProductVaultDocRecord[] }>({
-    queryKey: ['vault', 'docs'],
-    refetchOnWindowFocus: false,
-    queryFn: async () => {
-      const { data } = await API.get('/admin/vault/docs');
-      return data;
-    },
-  });
-
-  const serverPatch = (draftQuery.data?.draft ?? draftQuery.data?.published)?.patch ?? {};
-  const serverSummary = draftQuery.data?.draft?.changeSummary ?? '';
+  const serverPatch = (vaultQuery.data?.draft ?? vaultQuery.data?.published)?.patch ?? {};
+  const serverSummary = vaultQuery.data?.draft?.changeSummary ?? '';
   const patch = editedPatch ?? serverPatch;
   const changeSummary = editedSummary ?? serverSummary;
   const localDirty = editedPatch !== null || editedSummary !== null;
 
-  const matchedDoc = (docsQuery.data?.docs || []).find(
+  const matchedDoc = (vaultQuery.data?.docs || []).find(
     (d) => d.series === docSeries && d.topic === docTopic
   );
   const docTitle = docDraft?.title ?? matchedDoc?.title ?? '';
@@ -343,7 +335,7 @@ export default function ProductVault() {
   };
 
   const normalizedPatch = useMemo(() => stripBaselineEqualOverrides(patch), [patch]);
-  const publishedVersion = draftQuery.data?.published.version ?? 0;
+  const publishedVersion = vaultQuery.data?.published.version ?? 0;
 
   // Live deterministic browser-side smoke check
   const smokePreview = useMemo(() => {
@@ -436,7 +428,7 @@ export default function ProductVault() {
       const { data } = await API.put('/admin/vault/draft', {
         patch: cleaned,
         changeSummary,
-        expectedUpdatedAt: draftQuery.data?.draft?.updatedAt ?? null,
+        expectedUpdatedAt: vaultQuery.data?.draft?.updatedAt ?? null,
       });
       return data;
     },
@@ -444,7 +436,7 @@ export default function ProductVault() {
       setEditedPatch(null);
       setEditedSummary(null);
       toast.success('Vault draft validated and saved.');
-      qc.invalidateQueries({ queryKey: ['vault', 'draft'] });
+      qc.invalidateQueries({ queryKey: ['vault'] });
     },
     onError: (err: unknown) => {
       const axiosErr = err as { response?: { data?: { error?: string } } };
@@ -461,7 +453,7 @@ export default function ProductVault() {
       setEditedSummary(null);
       setConfirmAction(null);
       toast.info('Draft discarded. Reverted to active published catalog.');
-      qc.invalidateQueries({ queryKey: ['vault', 'draft'] });
+      qc.invalidateQueries({ queryKey: ['vault'] });
     },
     onError: (err: unknown) => {
       const axiosErr = err as { response?: { data?: { error?: string } } };
@@ -473,8 +465,8 @@ export default function ProductVault() {
     mutationFn: async () => {
       const cleaned = stripBaselineEqualOverrides(patch);
       // If user has unsaved local edits or no draft saved yet, save draft first then publish
-      let expectedAt = draftQuery.data?.draft?.updatedAt ?? null;
-      if (localDirty || !draftQuery.data?.draft) {
+      let expectedAt = vaultQuery.data?.draft?.updatedAt ?? null;
+      if (localDirty || !vaultQuery.data?.draft) {
         const saved = await API.put('/admin/vault/draft', {
           patch: cleaned,
           changeSummary,
@@ -542,7 +534,7 @@ export default function ProductVault() {
     onSuccess: () => {
       setDocDraft(null);
       toast.success(`Saved ${docSeries} / ${docTopic} documentation.`);
-      qc.invalidateQueries({ queryKey: ['vault', 'docs'] });
+      qc.invalidateQueries({ queryKey: ['vault'] });
     },
     onError: (err: unknown) => {
       const axiosErr = err as { response?: { data?: { error?: string } }; message?: string };
@@ -550,8 +542,8 @@ export default function ProductVault() {
     },
   });
 
-  const published = draftQuery.data?.published;
-  const savedDraft = draftQuery.data?.draft;
+  const published = vaultQuery.data?.published;
+  const savedDraft = vaultQuery.data?.draft;
   const publishedJson = JSON.stringify(published?.patch ?? {}, null, 2);
   const currentJson = JSON.stringify(normalizedPatch, null, 2);
   const hasDiffVsPublished = publishedJson !== currentJson;
@@ -676,24 +668,24 @@ export default function ProductVault() {
   }, [q]);
 
   const allMatchingDocs = useMemo(() => {
-    const allDocs = docsQuery.data?.docs || [];
+    const allDocs = vaultQuery.data?.docs || [];
     if (!q) return allDocs;
     return allDocs.filter((d) =>
       `${d.series} ${d.topic} ${d.title} ${d.contentMd} ${JSON.stringify(d.specsJson ?? {})}`
         .toLowerCase()
         .includes(q)
     );
-  }, [docsQuery.data?.docs, q]);
+  }, [vaultQuery.data?.docs, q]);
 
-  const docsForSeries = q ? allMatchingDocs : (docsQuery.data?.docs || []).filter((d) => d.series === docSeries);
+  const docsForSeries = q ? allMatchingDocs : (vaultQuery.data?.docs || []).filter((d) => d.series === docSeries);
 
   const filteredRevisions = useMemo(() => {
-    const revs = revisionsQuery.data?.revisions || [];
+    const revs = vaultQuery.data?.revisions || [];
     if (!q) return revs;
     return revs.filter((rev) =>
       `${rev.versionLabel} ${rev.status} ${rev.changeSummary || ''}`.toLowerCase().includes(q)
     );
-  }, [revisionsQuery.data?.revisions, q]);
+  }, [vaultQuery.data?.revisions, q]);
 
   const tabMatchCounts: Record<VaultTab, number> = useMemo(
     () => ({
@@ -723,7 +715,7 @@ export default function ProductVault() {
     ([tab, count]) => tab !== activeTab && count > 0
   );
 
-  if (draftQuery.isLoading) {
+  if (vaultQuery.isLoading) {
     return (
       <div className="flex h-64 items-center justify-center">
         <Loader2 className="h-7 w-7 animate-spin text-primary" />
@@ -731,7 +723,7 @@ export default function ProductVault() {
     );
   }
 
-  if (draftQuery.isError || !draftQuery.data) {
+  if (vaultQuery.isError || !vaultQuery.data) {
     return (
       <div className="mx-auto max-w-lg rounded-2xl border border-destructive/30 bg-card p-8 text-center shadow-xs space-y-3">
         <AlertTriangle className="h-8 w-8 text-destructive mx-auto" />
@@ -739,7 +731,7 @@ export default function ProductVault() {
         <p className="text-xs text-muted-foreground">
           Catalog editing is disabled until the active published revision can be loaded safely.
         </p>
-        <Button type="button" onClick={() => void draftQuery.refetch()}>
+        <Button type="button" onClick={() => void vaultQuery.refetch()}>
           <RotateCcw className="h-4 w-4 mr-1.5" /> Retry
         </Button>
       </div>

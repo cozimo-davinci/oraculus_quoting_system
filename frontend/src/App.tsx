@@ -9,18 +9,24 @@ import { RouteErrorBoundary } from '@/components/RouteErrorBoundary';
 import { Toaster } from '@/components/ui/sonner';
 import { AuthProvider, useAuth } from '@/context/AuthContext';
 import { lazyWithRetry } from '@/lib/lazyWithRetry';
+import { prefetchRoute, routeLoaders } from '@/lib/routePrefetch';
 import { queryClient } from '@/lib/queryClient';
 
-const Login = lazyWithRetry(() => import('@/app/routes/Login'));
-const Dashboard = lazyWithRetry(() => import('./app/routes/Dashboard'));
-const CreateUser = lazyWithRetry(() => import('@/app/routes/Admin/CreateUser'));
-const AllUsers = lazyWithRetry(() => import('@/app/routes/Admin/AllUsers'));
-const ProductVault = lazyWithRetry(() => import('@/app/routes/Admin/ProductVault'));
-const Calculator = lazyWithRetry(() => import('@/app/routes/Calculator'));
-const QuotePreview = lazyWithRetry(() => import('@/app/routes/QuotePreview'));
-const AiAssistant = lazyWithRetry(() => import('@/app/routes/AiAssistant'));
-const Profile = lazyWithRetry(() => import('@/app/routes/Profile'));
-const Support = lazyWithRetry(() => import('@/app/routes/Support'));
+const Login = lazyWithRetry(routeLoaders.login);
+const Dashboard = lazyWithRetry(routeLoaders.dashboard);
+const CreateUser = lazyWithRetry(routeLoaders.createUser);
+const AllUsers = lazyWithRetry(routeLoaders.allUsers);
+const ProductVault = lazyWithRetry(routeLoaders.productVault);
+const Calculator = lazyWithRetry(routeLoaders.calculator);
+const QuotePreview = lazyWithRetry(routeLoaders.quotePreview);
+const AiAssistant = lazyWithRetry(routeLoaders.aiAssistant);
+const Profile = lazyWithRetry(routeLoaders.profile);
+const Support = lazyWithRetry(routeLoaders.support);
+
+// Start fetching the current route's JS chunk immediately in parallel with GET /api/auth/me
+if (typeof window !== 'undefined') {
+  prefetchRoute(window.location.pathname);
+}
 
 function RouteLoader() {
   return (

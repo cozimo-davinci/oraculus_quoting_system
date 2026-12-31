@@ -337,6 +337,63 @@ export async function getDraftAndPublished(env: Env): Promise<{
   return { published, draft };
 }
 
+/**
+ * Loads published revision, pending draft, revision history, and product docs in a SINGLE SQL round-trip
+ * via `get_vault_bootstrap()` (eliminates 3 HTTP requests + 7 sequential/parallel DB queries on Product Vault load).
+ */
+export async function getVaultBootstrap(env: Env): Promise<{
+  published: CatalogRevisionRecord;
+  draft: CatalogRevisionRecord | null;
+  revisions: CatalogRevisionRecord[];
+  docs: ProductVaultDocRecord[];
+}> {
+  const adminDb = createAdminSupabase(env);
+  const { data, error } = await adminDb.rpc('get_vault_bootstrap');
+  if (error) throw error;
+
+  const payload = (data && typeof data === 'object' ? data : {}) as Record<string, unknown>;
+  const rawPub = payload.published && typeof payload.published === 'object'
+    ? (payload.published as Record<string, unknown>)
+    : null;
+  const rawDraft = payload.draft && typeof payload.draft === 'object'
+    ? (payload.draft as Record<string, unknown>)
+    : null;
+  const rawRevisions = Array.isArray(payload.revisions)
+    ? (payload.revisions as Array<Record<string, unknown>>)
+    : [];
+  const rawDocs = Array.isArray(payload.docs)
+    ? (payload.docs as Array<Record<string, unknown>>)
+    : [];
+
+  const published: CatalogRevisionRecord = rawPub
+    ? mapRevisionRow(rawPub)
+    : {
+        version: 0,
+        versionLabel: formatCatalogVersion(0),
+        status: 'published',
+        patch: {},
+        changeSummary: 'Baseline catalog',
+        updatedBy: null,
+        createdAt: new Date(0).toISOString(),
+        updatedAt: new Date(0).toISOString(),
+      };
+
+  const draft = rawDraft ? mapRevisionRow(rawDraft) : null;
+  const revisions = rawRevisions.map((row) => mapRevisionRow(row));
+  const docs: ProductVaultDocRecord[] = rawDocs.map((row) => ({
+    id: String(row.id),
+    series: (row.series === 'Amalfi' ? 'Amalfi' : 'Capri') as ActiveDoorSeries,
+    topic: String(row.topic),
+    title: String(row.title),
+    contentMd: String(row.content_md || ''),
+    specsJson: (row.specs_json && typeof row.specs_json === 'object' ? row.specs_json : {}) as Record<string, unknown>,
+    updatedBy: row.updated_by ? String(row.updated_by) : null,
+    updatedAt: String(row.updated_at || new Date().toISOString()),
+  }));
+
+  return { published, draft, revisions, docs };
+}
+
 export async function saveVaultDraft(
   env: Env,
   actorUserId: string,

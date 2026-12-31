@@ -3,7 +3,7 @@ import {
   PDF_FOOTER_TEMPLATE,
   PDF_TEMPLATE_VERSION,
   type RenderQuotePdfInput,
-} from '@sliding-doors/shared';
+} from '@sliding-doors/shared/pdf-templates';
 import type { Env } from '../env';
 import { logJson } from '../env';
 

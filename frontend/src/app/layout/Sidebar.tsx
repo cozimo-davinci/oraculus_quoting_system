@@ -22,6 +22,7 @@ import { useAuth } from '@/context/AuthContext';
 import { WORKSPACE_BRAND } from '@/constants/brand';
 import { OraculusLogoMark } from '@/components/OraculusLogoMark';
 import { ProfileDropdown } from '@/components/ui/viora/profile-dropdown';
+import { prefetchRoute } from '@/lib/routePrefetch';
 
 const items: Array<{
   title: string;
@@ -100,6 +101,8 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
       <SidebarHeader>
         <button
           type="button"
+          onMouseEnter={() => prefetchRoute('/dashboard')}
+          onFocus={() => prefetchRoute('/dashboard')}
           onClick={() => navigate('/dashboard')}
           title={`${WORKSPACE_BRAND.name} — Dashboard`}
           className="flex w-full items-center gap-2.5 rounded-lg p-1.5 text-left transition-colors hover:bg-sidebar-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer group-data-[collapsible=icon]:p-0 group-data-[collapsible=icon]:justify-center"
@@ -139,6 +142,8 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
                       <a
                         href={item.url}
                         aria-label={badgeCount > 0 ? `${label}, ${badgeCount} unread` : label}
+                        onMouseEnter={() => prefetchRoute(item.url)}
+                        onFocus={() => prefetchRoute(item.url)}
                         onClick={(e) => {
                           // Preserve native open-in-new-tab on Ctrl/Cmd/Shift/middle click
                           if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {

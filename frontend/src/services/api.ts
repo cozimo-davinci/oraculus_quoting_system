@@ -13,8 +13,15 @@ const API = axios.create({
 
 const REFRESH_TS_KEY = 'sd-auth-refreshed-at';
 let refreshPromise: Promise<boolean> | null = null;
+let lastRefreshedUser: Record<string, unknown> | null = null;
 let lastNotifiedCatalogVersion: string | null = null;
 let authRedirectDispatched = false;
+
+export function consumeLastRefreshedUser(): Record<string, unknown> | null {
+  const u = lastRefreshedUser;
+  lastRefreshedUser = null;
+  return u;
+}
 
 function readLastRefreshTs(): number {
   try {
@@ -43,8 +50,17 @@ export function clearLastRefreshTs(): void {
 async function runSingleRefresh(): Promise<boolean> {
   return axios
     .post(`${baseURL}/auth/refresh`, {}, { withCredentials: true, timeout: 10_000 })
-    .then(() => true)
-    .catch(() => false);
+    .then((res) => {
+      lastRefreshedUser =
+        res.data?.authenticated && res.data?.user && typeof res.data.user === 'object'
+          ? (res.data.user as Record<string, unknown>)
+          : null;
+      return true;
+    })
+    .catch(() => {
+      lastRefreshedUser = null;
+      return false;
+    });
 }
 
 export async function attemptRefresh(): Promise<boolean> {

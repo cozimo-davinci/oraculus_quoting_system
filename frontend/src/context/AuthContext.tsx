@@ -5,7 +5,7 @@ import {
   type ActiveDoorSeries,
   type UserRole,
 } from '@sliding-doors/shared';
-import API, { attemptRefresh, clearLastRefreshTs } from '@/services/api';
+import API, { attemptRefresh, clearLastRefreshTs, consumeLastRefreshedUser } from '@/services/api';
 import { queryClient } from '@/lib/queryClient';
 import { clearPreferredLanguageCache, setPreferredLanguageCache } from '@/constants/languages';
 import { clearAllPdfOptionSelections, clearCopiedLineItem } from '@/lib/lineItemClipboard';
@@ -78,6 +78,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         // Coalesce expired-cookie boot refresh through the cross-tab Web Locks mutex
         const refreshed = await attemptRefresh();
         if (refreshed) {
+          // Reuse user returned directly by POST /api/auth/refresh (avoids a 3rd sequential /auth/me round-trip)
+          const refreshedUser = parseAuthUser(consumeLastRefreshedUser());
+          if (refreshedUser) {
+            setUser(refreshedUser);
+            setIsAuthRedirecting(false);
+            return;
+          }
           try {
             const parsed = await fetchMe();
             if (parsed) {

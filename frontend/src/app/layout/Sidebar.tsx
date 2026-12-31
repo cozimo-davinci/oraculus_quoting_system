@@ -15,6 +15,8 @@ import { LayoutDashboard, Users, Bot, Database } from 'lucide-react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { hasRoleAtLeast, type UserRole } from '@sliding-doors/shared';
 import { useAuth } from '@/context/AuthContext';
+import { WORKSPACE_BRAND } from '@/constants/brand';
+import { OraculusLogoMark } from '@/components/OraculusLogoMark';
 import { ProfileDropdown } from '@/components/ui/viora/profile-dropdown';
 
 const items: Array<{
@@ -63,17 +65,22 @@ export function AppSidebar({ ...props }: React.ComponentProps<typeof Sidebar>) {
   return (
     <Sidebar collapsible="icon" {...props} className="border-r border-sidebar-border bg-sidebar text-sidebar-foreground">
       <SidebarHeader>
-        <div className="flex items-center gap-2.5 p-2">
-          <div className="w-8 h-8 rounded-lg bg-primary flex items-center justify-center shrink-0 shadow-xs">
-            <span className="font-bold text-primary-foreground text-sm">C</span>
-          </div>
+        <button
+          type="button"
+          onClick={() => navigate('/dashboard')}
+          title={`${WORKSPACE_BRAND.name} — Dashboard`}
+          className="flex w-full items-center gap-2.5 rounded-lg p-1.5 text-left transition-colors hover:bg-sidebar-accent/50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer group-data-[collapsible=icon]:p-0 group-data-[collapsible=icon]:justify-center"
+        >
+          <OraculusLogoMark />
           <div className="flex flex-col min-w-0 group-data-[collapsible=icon]:hidden">
-            <span className="font-bold tracking-tight text-sidebar-foreground truncate">CCWD Quoting</span>
+            <span className="font-bold tracking-tight text-sidebar-foreground truncate">
+              {WORKSPACE_BRAND.name}
+            </span>
             <span className="text-[10px] uppercase tracking-widest text-muted-foreground truncate">
               {roleBadgeLabel}
             </span>
           </div>
-        </div>
+        </button>
       </SidebarHeader>
       <SidebarContent>
         <SidebarGroup>

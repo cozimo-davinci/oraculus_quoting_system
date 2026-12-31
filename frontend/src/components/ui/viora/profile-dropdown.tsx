@@ -24,7 +24,15 @@ function formatRoleLabel(role?: UserRole): string {
   return 'Sales Rep';
 }
 
-function getInitials(email?: string): string {
+function getInitials(fullName?: string | null, email?: string): string {
+  const source = fullName?.trim();
+  if (source) {
+    const parts = source.split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) {
+      return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
+    }
+    return source.slice(0, 2).toUpperCase();
+  }
   if (!email) return 'U';
   const local = email.split('@')[0] || 'U';
   const parts = local.split(/[._-]+/).filter(Boolean);
@@ -68,7 +76,8 @@ export function ProfileDropdown() {
   };
 
   const roleLabel = formatRoleLabel(user?.role);
-  const initials = getInitials(user?.email);
+  const displayName = user?.fullName?.trim() || user?.email || 'Account';
+  const initials = getInitials(user?.fullName, user?.email);
 
   const RoleIcon = user?.role === 'sysadmin' ? Crown : user?.role === 'admin' ? Shield : UserIcon;
 
@@ -79,7 +88,7 @@ export function ProfileDropdown() {
           type="button"
           className={cn(
             'group/profile relative flex w-full items-center gap-2.5 rounded-xl border border-sidebar-border/80 bg-sidebar-accent/40 p-2 text-left transition-all duration-150 hover:bg-sidebar-accent focus:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer',
-            'group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-1.5 group-data-[collapsible=icon]:border-transparent group-data-[collapsible=icon]:bg-transparent'
+            'group-data-[collapsible=icon]:justify-center group-data-[collapsible=icon]:p-0 group-data-[collapsible=icon]:border-transparent group-data-[collapsible=icon]:bg-transparent'
           )}
           aria-label="Open account menu"
         >
@@ -95,7 +104,7 @@ export function ProfileDropdown() {
 
           <div className="min-w-0 flex-1 group-data-[collapsible=icon]:hidden">
             <div className="truncate text-xs font-semibold text-sidebar-foreground">
-              {user?.email || 'Account'}
+              {displayName}
             </div>
             <div className="flex items-center gap-1.5 text-[10px] font-medium text-muted-foreground">
               <RoleIcon className="h-3 w-3 shrink-0 text-primary" />
@@ -126,7 +135,10 @@ export function ProfileDropdown() {
                 {initials}
               </div>
               <div className="min-w-0 flex-1">
-                <p className="truncate text-xs font-semibold text-foreground">{user?.email}</p>
+                <p className="truncate text-xs font-semibold text-foreground">{displayName}</p>
+                {user?.fullName?.trim() && (
+                  <p className="truncate text-[10px] text-muted-foreground">{user.email}</p>
+                )}
                 <div className="mt-0.5 flex items-center gap-1 text-[11px] text-muted-foreground">
                   <RoleIcon className="h-3 w-3 text-primary" />
                   <span>{roleLabel}</span>

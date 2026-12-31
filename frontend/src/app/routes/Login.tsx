@@ -5,6 +5,8 @@ import { z } from 'zod';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
 import { useAuth } from '@/context/AuthContext';
+import { WORKSPACE_BRAND } from '@/constants/brand';
+import { OraculusLogoMark } from '@/components/OraculusLogoMark';
 import { Input } from '@/components/ui/input';
 import { Button } from '@/components/ui/button';
 import { Card, CardHeader, CardContent, CardFooter } from '@/components/ui/card';
@@ -59,11 +61,9 @@ export default function Login() {
             <div className="w-full max-w-md">
                 <Card className="bg-card border-border shadow-lg rounded-2xl">
                     <CardHeader className="text-center space-y-2 pb-6">
-                        <div className="mx-auto w-12 h-12 bg-primary/10 border border-primary/20 rounded-xl flex items-center justify-center mb-2">
-                            <Lock className="w-5 h-5 text-primary" />
-                        </div>
-                        <h1 className="text-2xl font-bold tracking-tight text-foreground">Welcome Back</h1>
-                        <p className="text-sm text-muted-foreground">Sign in to access the sliding doors quoting workspace</p>
+                        <OraculusLogoMark className="mx-auto w-12 h-12 rounded-xl mb-2" />
+                        <h1 className="text-2xl font-bold tracking-tight text-foreground">{WORKSPACE_BRAND.name}</h1>
+                        <p className="text-sm text-muted-foreground">{WORKSPACE_BRAND.loginSubtitle}</p>
                     </CardHeader>
 
                     <CardContent>
@@ -115,7 +115,7 @@ export default function Login() {
                     </CardContent>
                     <CardFooter className="text-center justify-center pb-6">
                         <p className="text-xs text-muted-foreground font-medium">
-                            Restricted access &bull; Internal CCWD workspace
+                            {WORKSPACE_BRAND.loginFooter}
                         </p>
                     </CardFooter>
                 </Card>

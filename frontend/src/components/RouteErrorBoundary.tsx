@@ -1,6 +1,7 @@
 import { useRouteError, isRouteErrorResponse, useNavigate } from 'react-router-dom';
 import { AlertTriangle, Home, RefreshCw, Sparkles } from 'lucide-react';
 import { Button } from '@/components/ui/button';
+import { WORKSPACE_BRAND } from '@/constants/brand';
 import { isChunkLoadError } from '@/lib/lazyWithRetry';
 
 interface RouteErrorBoundaryProps {
@@ -21,7 +22,7 @@ export function RouteErrorBoundary({ embedded = false }: RouteErrorBoundaryProps
       : 'Something Went Wrong';
 
   const description = isChunkError
-    ? 'A newer version of Sliding Doors Tool was deployed while this tab was open. Reload the page to load the latest files.'
+    ? `A newer version of ${WORKSPACE_BRAND.name} was deployed while this tab was open. Reload the page to load the latest files.`
     : isNotFound
       ? 'The page you are looking for does not exist or may have moved.'
       : 'An unexpected error occurred while rendering this page. Reloading usually resolves the issue.';

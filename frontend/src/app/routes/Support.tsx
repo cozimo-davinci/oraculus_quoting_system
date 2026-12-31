@@ -11,6 +11,7 @@ import {
   Crown,
   FolderOpen,
   Inbox,
+  Languages,
   Loader2,
   MessageSquare,
   Mic,
@@ -40,6 +41,13 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import { LetterLimit } from '@/components/ui/viora/letter-limit';
 import {
   SupportMessageBubble,
@@ -58,7 +66,7 @@ import {
   uploadSupportAttachment,
   type UploadedSupportAttachment,
 } from '@/lib/supportUpload';
-import { getDefaultPreferredLanguage } from '@/constants/languages';
+import { getDefaultPreferredLanguage, SUPPORTED_LANGUAGES } from '@/constants/languages';
 import { cn } from '@/lib/utils';
 
 interface SupportThreadSummary {
@@ -205,10 +213,20 @@ export default function Support() {
     }
   }, []);
 
-  // Translations map (ephemeral UI toggle + server cached)
+  // Translations map (ephemeral UI toggle + server cached) + top-level language picker modal
   const [translations, setTranslations] = useState<Record<string, MessageTranslationState>>({});
   const [translatingId, setTranslatingId] = useState<string | null>(null);
+  const [translateTargetMsg, setTranslateTargetMsg] = useState<SupportMessageItem | null>(null);
+  const [translateLangFilter, setTranslateLangFilter] = useState('');
   const preferredLang = getDefaultPreferredLanguage(user?.preferredLanguage);
+
+  const filteredTranslateLanguages = translateLangFilter.trim()
+    ? SUPPORTED_LANGUAGES.filter((l) =>
+        `${l.name} ${l.nativeName} ${l.code}`
+          .toLowerCase()
+          .includes(translateLangFilter.trim().toLowerCase())
+      )
+    : SUPPORTED_LANGUAGES;
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
@@ -1179,6 +1197,10 @@ export default function Support() {
                       onEdit={handleEditMessage}
                       onRequestDelete={(target) => setDeleteTargetMsg(target)}
                       onTranslate={handleTranslateMessage}
+                      onRequestTranslatePicker={(target) => {
+                        setTranslateLangFilter('');
+                        setTranslateTargetMsg(target);
+                      }}
                       onToggleTranslationVisibility={handleToggleTranslation}
                       onJumpToMessage={scrollToMessage}
                       onPreviewAttachments={openAttachmentPreview}
@@ -1384,6 +1406,92 @@ export default function Support() {
         items={previewModal.items}
         initialIndex={previewModal.index}
       />
+
+      {/* Top-level 76-Language Translation Picker Modal (avoids Radix ContextMenu/Popover dismiss races) */}
+      <Dialog
+        open={Boolean(translateTargetMsg)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setTranslateTargetMsg(null);
+            setTranslateLangFilter('');
+          }
+        }}
+      >
+        <DialogContent className="bg-card border-border text-foreground sm:max-w-md max-h-[82dvh] flex flex-col">
+          <DialogHeader>
+            <DialogTitle className="flex items-center gap-2">
+              <Languages className="h-4 w-4 text-primary" />
+              Translate message
+            </DialogTitle>
+            <DialogDescription>
+              Choose any of {SUPPORTED_LANGUAGES.length} supported languages.
+            </DialogDescription>
+          </DialogHeader>
+
+          <div className="relative">
+            <Search className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-muted-foreground" />
+            <input
+              type="text"
+              value={translateLangFilter}
+              onChange={(e) => setTranslateLangFilter(e.target.value)}
+              placeholder="Search language (e.g. Spanish, French, Ukrainian)..."
+              aria-label="Filter translation languages"
+              autoFocus
+              className="h-9 w-full rounded-xl border border-input bg-background pl-9 pr-8 text-xs text-foreground placeholder:text-muted-foreground outline-none focus:ring-2 focus:ring-primary/25"
+            />
+            {translateLangFilter && (
+              <button
+                type="button"
+                onClick={() => setTranslateLangFilter('')}
+                aria-label="Clear language search"
+                className="absolute right-2.5 top-2.5 text-muted-foreground hover:text-foreground cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
+          </div>
+
+          <div className="flex-1 min-h-0 overflow-y-auto pr-1 grid grid-cols-1 sm:grid-cols-2 gap-1.5 custom-scrollbar">
+            {filteredTranslateLanguages.length === 0 ? (
+              <div className="col-span-full py-10 text-center text-xs text-muted-foreground">
+                No matching languages
+              </div>
+            ) : (
+              filteredTranslateLanguages.map((lang) => {
+                const isPreferred = lang.code === preferredLang;
+                return (
+                  <button
+                    key={lang.code}
+                    type="button"
+                    onClick={() => {
+                      const targetId = translateTargetMsg?.id;
+                      setTranslateTargetMsg(null);
+                      setTranslateLangFilter('');
+                      if (targetId) {
+                        void handleTranslateMessage(targetId, lang.code);
+                      }
+                    }}
+                    className={cn(
+                      'flex items-center justify-between gap-2 rounded-xl border px-3 py-2 text-left text-xs transition-colors cursor-pointer',
+                      isPreferred
+                        ? 'border-primary/45 bg-primary/10 text-foreground hover:bg-primary/15'
+                        : 'border-border bg-background text-foreground hover:bg-accent'
+                    )}
+                  >
+                    <div className="min-w-0">
+                      <div className="font-semibold truncate">{lang.name}</div>
+                      <div className="text-[10px] text-muted-foreground truncate">{lang.nativeName}</div>
+                    </div>
+                    <span className="font-mono text-[10px] uppercase text-muted-foreground shrink-0">
+                      {lang.code}
+                    </span>
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </DialogContent>
+      </Dialog>
 
       <AlertDialog
         open={Boolean(deleteTargetMsg)}

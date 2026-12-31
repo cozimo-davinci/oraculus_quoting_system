@@ -76,21 +76,19 @@ export function SupportFileCard({
   const isImageThumb = Boolean(thumbnailUrl && meta.iconKind === 'image');
   const isMineBubble = variant === 'bubble-mine';
 
+  // Use a crisp elevated card surface across all bubble backgrounds so file icons, badges,
+  // and text stay high-contrast and never look muddy over warm/colored chat bubbles.
   const cardSurface = isMineBubble
-    ? 'border-white/20 bg-black/15 text-user-bubble-foreground hover:bg-black/22'
-    : 'border-border bg-card text-foreground hover:border-primary/40 hover:bg-accent/40';
+    ? 'border-black/10 dark:border-white/15 bg-card/95 text-foreground shadow-sm hover:bg-card hover:border-primary/45'
+    : 'border-border bg-card text-foreground shadow-xs hover:border-primary/40 hover:bg-accent/40';
 
   const content = (
     <>
       {/* Upper square-ish preview stage */}
       <div
         className={cn(
-          'relative flex h-[70px] w-full items-center justify-center overflow-hidden rounded-xl border',
-          isImageThumb
-            ? 'border-black/10 dark:border-white/10 bg-muted/50'
-            : isMineBubble
-              ? 'border-white/15 bg-white/10'
-              : meta.stageClass
+          'relative flex h-[72px] w-full items-center justify-center overflow-hidden rounded-xl border',
+          isImageThumb ? 'border-black/10 dark:border-white/10 bg-muted/50' : meta.stageClass
         )}
       >
         {isImageThumb ? (
@@ -102,10 +100,7 @@ export function SupportFileCard({
           />
         ) : (
           <div className="flex flex-col items-center justify-center gap-1">
-            <FileTypeIcon
-              iconKind={meta.iconKind}
-              className={cn('h-7 w-7', isMineBubble ? 'text-user-bubble-foreground' : meta.iconClass)}
-            />
+            <FileTypeIcon iconKind={meta.iconKind} className={cn('h-7 w-7', meta.iconClass)} />
           </div>
         )}
 
@@ -121,7 +116,7 @@ export function SupportFileCard({
 
         {/* Subtle hover preview indicator */}
         {onPreview && !disabled && (
-          <span className="pointer-events-none absolute top-1.5 right-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-black/55 text-white opacity-0 transition-opacity group-hover/filecard:opacity-100">
+          <span className="pointer-events-none absolute top-1.5 right-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-black/60 text-white opacity-0 transition-opacity group-hover/filecard:opacity-100">
             <Eye className="h-3 w-3" />
           </span>
         )}
@@ -129,21 +124,10 @@ export function SupportFileCard({
 
       {/* Lower metadata: filename + size */}
       <div className="w-full space-y-0.5 px-0.5 pt-1.5 text-left">
-        <div
-          className={cn(
-            'truncate text-[11px] font-semibold leading-tight',
-            isMineBubble ? 'text-user-bubble-foreground' : 'text-foreground'
-          )}
-          title={fileName}
-        >
+        <div className="truncate text-[11px] font-semibold leading-tight text-foreground" title={fileName}>
           {fileName}
         </div>
-        <div
-          className={cn(
-            'truncate font-mono text-[10px] tabular-nums',
-            isMineBubble ? 'text-user-bubble-foreground/75' : 'text-muted-foreground'
-          )}
-        >
+        <div className="truncate font-mono text-[10px] tabular-nums text-muted-foreground">
           {disabled ? 'Unavailable' : formatBytes(sizeBytes)}
         </div>
       </div>

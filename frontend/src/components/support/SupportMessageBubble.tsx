@@ -198,10 +198,24 @@ export function SupportMessageBubble({
         )}
       </div>
 
-      <div className={cn('flex items-center gap-1.5 max-w-[92%] sm:max-w-[82%]', isMine ? 'flex-row-reverse' : 'flex-row')}>
+      <div
+        className={cn(
+          'flex items-center gap-1.5 max-w-[92%] sm:max-w-[84%]',
+          isMine ? 'flex-row-reverse' : 'flex-row'
+        )}
+      >
         <div
           className={cn(
-            'rounded-2xl px-3.5 sm:px-4 py-2.5 text-sm leading-relaxed shadow-xs min-w-[120px] space-y-2',
+            'rounded-2xl text-sm leading-relaxed shadow-xs space-y-2',
+            // Consistent, responsive bubble widths across mobile, tablet, and desktop:
+            // - Single-image bubbles hug the image width so text wraps neatly underneath with zero empty side gap.
+            // - Multi-image bubbles match the 2-column grid width cleanly.
+            // - Text/file bubbles stay within a crisp, comfortable reading measure.
+            !isDeleted && !isEditing && imageAttachments.length === 1
+              ? 'w-[min(78vw,310px)] sm:w-[310px] p-2.5'
+              : !isDeleted && !isEditing && imageAttachments.length > 1
+                ? 'w-[min(82vw,340px)] sm:w-[340px] p-2.5'
+                : 'w-fit min-w-[120px] max-w-[min(82vw,420px)] md:max-w-[480px] lg:max-w-[540px] px-3.5 sm:px-4 py-2.5',
             isDeleted
               ? 'bg-muted/50 border border-dashed border-border text-muted-foreground italic'
               : isMine
@@ -285,13 +299,13 @@ export function SupportMessageBubble({
                         type="button"
                         onClick={() => onPreviewAttachments?.(previewableAttachments, 0)}
                         title={`Preview ${img.fileName}`}
-                        className="group/img relative block w-fit max-w-full overflow-hidden rounded-xl border border-black/10 dark:border-white/15 bg-black/5 shadow-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                        className="group/img relative block w-full overflow-hidden rounded-xl border border-black/10 dark:border-white/15 bg-black/5 shadow-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                       >
                         <img
                           src={img.signedUrl}
                           alt={img.fileName}
                           loading="lazy"
-                          className="block max-h-72 w-auto max-w-full object-contain transition-transform duration-200 group-hover/img:scale-[1.015]"
+                          className="block w-full max-h-[360px] object-cover transition-transform duration-200 group-hover/img:scale-[1.015]"
                         />
                         <span
                           className={cn(
@@ -401,7 +415,14 @@ export function SupportMessageBubble({
 
               {/* Message text */}
               {message.body && (
-                <div className="whitespace-pre-wrap break-words">{message.body}</div>
+                <div
+                  className={cn(
+                    'whitespace-pre-wrap break-words',
+                    imageAttachments.length > 0 && 'px-1 pb-0.5'
+                  )}
+                >
+                  {message.body}
+                </div>
               )}
             </>
           )}

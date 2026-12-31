@@ -17,7 +17,7 @@ import {
 import type { z } from 'zod';
 import { createAdminSupabase, createUserSupabase } from '../auth/session';
 import { AccessForbiddenError, assertAllowedSeries, getEffectiveAllowedSeries } from '../auth/access';
-import type { Env } from '../env';
+import { logJson, type Env } from '../env';
 import { computeAdminCompanyCost } from './costService';
 import { QuoteLockedError } from './lockService';
 import { getActiveCatalog } from './vaultService';
@@ -138,6 +138,39 @@ function handleFencedRpcResult(res: Record<string, unknown> | null): Record<stri
 }
 
 /**
+ * Converts a local YYYY-MM-DD calendar date in America/Toronto to exact UTC ISO bounds.
+ */
+function torontoDateBoundsToUtc(yyyyMmDd: string): { startIso: string; endIso: string } {
+  const [yStr, mStr, dStr] = yyyyMmDd.split('-');
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+
+  // Determine the Toronto UTC offset at noon on that calendar date (handles EST -05:00 & EDT -04:00)
+  const probeUtc = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+  const tzParts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/Toronto',
+    timeZoneName: 'shortOffset',
+  }).formatToParts(probeUtc);
+  const offsetText = tzParts.find((p) => p.type === 'timeZoneName')?.value || 'GMT-5';
+  const match = /GMT([+-])(\d{1,2})(?::?(\d{2}))?/.exec(offsetText);
+  const sign = match?.[1] === '+' ? 1 : -1;
+  const offsetHours = match ? Number(match[2]) : 5;
+  const offsetMins = match?.[3] ? Number(match[3]) : 0;
+  const offsetMs = sign * (offsetHours * 60 + offsetMins) * 60_000;
+
+  const startUtcMs = Date.UTC(y, m - 1, d, 0, 0, 0, 0) - offsetMs;
+  const endUtcMs = Date.UTC(y, m - 1, d, 23, 59, 59, 999) - offsetMs;
+  return {
+    startIso: new Date(startUtcMs).toISOString(),
+    endIso: new Date(endUtcMs).toISOString(),
+  };
+}
+
+export type QuoteSortField = 'updated_at' | 'created_at' | 'total';
+export type QuoteSortDir = 'asc' | 'desc';
+
+/**
  * Shared Application Service Layer used identically by HTTP routes and AI tools.
  * All queries run via a per-request user-JWT Supabase client so Postgres RLS enforces admin-all / employee-own.
  */
@@ -153,19 +186,31 @@ export const QuoteService = {
       series?: string;
       date?: string;
       userId?: string;
+      sortBy?: QuoteSortField;
+      sortDir?: QuoteSortDir;
+      requestId?: string;
     } = {}
   ) {
+    const startedAt = Date.now();
     const page = Math.max(1, opts.page || 1);
     const limit = Math.min(50, Math.max(1, opts.limit || 20));
     const from = (page - 1) * limit;
     const to = from + limit - 1;
+
+    const sortBy: QuoteSortField =
+      opts.sortBy === 'total' || opts.sortBy === 'created_at' || opts.sortBy === 'updated_at'
+        ? opts.sortBy
+        : 'updated_at';
+    const sortDir: QuoteSortDir = opts.sortDir === 'asc' ? 'asc' : 'desc';
+    const ascending = sortDir === 'asc';
 
     // User-JWT client relies on quotes RLS (admin/sysadmin all; user sees created_by, assigned_to, and quote_participants)
     const db = createUserSupabase(env, actor.accessToken);
     let query = db
       .from('quotes')
       .select(QUOTE_SUMMARY_COLUMNS, { count: 'exact' })
-      .order('updated_at', { ascending: false })
+      .order(sortBy, { ascending, nullsFirst: false })
+      .order('id', { ascending: false })
       .range(from, to);
 
     if (opts.status && opts.status !== 'all') {
@@ -184,8 +229,8 @@ export const QuoteService = {
     }
 
     if (opts.date && ISO_DATE_REGEX.test(opts.date.trim())) {
-      const d = opts.date.trim();
-      query = query.gte('created_at', `${d}T00:00:00.000Z`).lte('created_at', `${d}T23:59:59.999Z`);
+      const { startIso, endIso } = torontoDateBoundsToUtc(opts.date.trim());
+      query = query.gte('updated_at', startIso).lte('updated_at', endIso);
     }
 
     if (opts.search && opts.search.trim().length > 0) {
@@ -205,6 +250,23 @@ export const QuoteService = {
 
     const { data, error, count } = await query;
     if (error) throw error;
+
+    const durationMs = Date.now() - startedAt;
+    if (durationMs > 500) {
+      logJson('warn', {
+        requestId: opts.requestId || 'internal',
+        event: 'quotes_list_slow',
+        actorUserId: actor.userId,
+        durationMs,
+        sortBy,
+        sortDir,
+        hasSearch: Boolean(opts.search?.trim()),
+        hasOwnerFilter: Boolean(opts.userId?.trim()),
+        hasDateFilter: Boolean(opts.date?.trim()),
+        page,
+        resultCount: data?.length ?? 0,
+      });
+    }
 
     const rows = (data || []) as Array<Record<string, unknown>>;
     const nameMap = await fetchProfileDisplayNames(

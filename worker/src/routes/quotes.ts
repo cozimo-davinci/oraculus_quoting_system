@@ -230,6 +230,13 @@ quoteRoutes.get('/', async (c) => {
     const series = c.req.query('series') || undefined;
     const date = c.req.query('date') || undefined;
     const userId = c.req.query('userId') || undefined;
+    const rawSortBy = c.req.query('sortBy');
+    const rawSortDir = c.req.query('sortDir');
+    const sortBy =
+      rawSortBy === 'total' || rawSortBy === 'created_at' || rawSortBy === 'updated_at'
+        ? rawSortBy
+        : 'updated_at';
+    const sortDir = rawSortDir === 'asc' ? 'asc' : 'desc';
 
     const result = await QuoteService.listQuotes(c.env, actor, {
       page,
@@ -239,6 +246,9 @@ quoteRoutes.get('/', async (c) => {
       series,
       date,
       userId,
+      sortBy,
+      sortDir,
+      requestId,
     });
 
     c.header('X-Catalog-Version', result.catalogVersion);

@@ -1,4 +1,4 @@
-import { lazy, Suspense, useMemo, useState } from 'react';
+import { Suspense, useMemo, useState } from 'react';
 import { motion, useDragControls } from 'motion/react';
 import { calculateDoorPrice, hasRoleAtLeast } from '@sliding-doors/shared';
 import { GripHorizontal, FileText, DollarSign } from 'lucide-react';
@@ -12,9 +12,10 @@ import { useQuoteStore } from '@/app/store/quoteStore';
 import { usePricingCalculator } from '@/app/hooks/usePricingCalculator';
 import { useActiveCatalog } from '@/app/hooks/useActiveCatalog';
 import { useAuth } from '@/context/AuthContext';
+import { lazyWithRetry } from '@/lib/lazyWithRetry';
 import { DiscountModal } from './DiscountModal';
 
-const DealerCostFooter = lazy(() => import('./DealerCostFooter'));
+const DealerCostFooter = lazyWithRetry(() => import('./DealerCostFooter'));
 
 interface FloatingPriceBreakdownProps {
   open: boolean;

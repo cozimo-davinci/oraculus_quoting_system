@@ -1,23 +1,25 @@
-import { lazy, Suspense } from 'react';
+import { Suspense } from 'react';
 import { createBrowserRouter, RouterProvider, Navigate, Outlet } from 'react-router-dom';
 import { QueryClientProvider } from '@tanstack/react-query';
 import { ThemeProvider } from 'next-themes';
 import { Loader2 } from 'lucide-react';
 import { hasRoleAtLeast, type UserRole } from '@sliding-doors/shared';
 import SidebarLayout from '@/app/layout/SidebarLayout';
+import { RouteErrorBoundary } from '@/components/RouteErrorBoundary';
 import { Toaster } from '@/components/ui/sonner';
 import { AuthProvider, useAuth } from '@/context/AuthContext';
+import { lazyWithRetry } from '@/lib/lazyWithRetry';
 import { queryClient } from '@/lib/queryClient';
 
-const Login = lazy(() => import('@/app/routes/Login'));
-const Dashboard = lazy(() => import('./app/routes/Dashboard'));
-const CreateUser = lazy(() => import('@/app/routes/Admin/CreateUser'));
-const AllUsers = lazy(() => import('@/app/routes/Admin/AllUsers'));
-const ProductVault = lazy(() => import('@/app/routes/Admin/ProductVault'));
-const Calculator = lazy(() => import('@/app/routes/Calculator'));
-const QuotePreview = lazy(() => import('@/app/routes/QuotePreview'));
-const AiAssistant = lazy(() => import('@/app/routes/AiAssistant'));
-const Profile = lazy(() => import('@/app/routes/Profile'));
+const Login = lazyWithRetry(() => import('@/app/routes/Login'));
+const Dashboard = lazyWithRetry(() => import('./app/routes/Dashboard'));
+const CreateUser = lazyWithRetry(() => import('@/app/routes/Admin/CreateUser'));
+const AllUsers = lazyWithRetry(() => import('@/app/routes/Admin/AllUsers'));
+const ProductVault = lazyWithRetry(() => import('@/app/routes/Admin/ProductVault'));
+const Calculator = lazyWithRetry(() => import('@/app/routes/Calculator'));
+const QuotePreview = lazyWithRetry(() => import('@/app/routes/QuotePreview'));
+const AiAssistant = lazyWithRetry(() => import('@/app/routes/AiAssistant'));
+const Profile = lazyWithRetry(() => import('@/app/routes/Profile'));
 
 function RouteLoader() {
   return (
@@ -54,36 +56,46 @@ const ProtectedRoute = ({ requiredRole }: { requiredRole?: UserRole }) => {
 };
 
 const router = createBrowserRouter([
-  { path: '/login', element: <LazyPage><Login /></LazyPage> },
   {
-    element: <ProtectedRoute />,
+    errorElement: <RouteErrorBoundary />,
     children: [
+      { path: '/login', element: <LazyPage><Login /></LazyPage> },
       {
-        element: <SidebarLayout />,
+        element: <ProtectedRoute />,
         children: [
-          { path: '/dashboard', element: <LazyPage><Dashboard /></LazyPage> },
-          { path: '/calculator', element: <LazyPage><Calculator /></LazyPage> },
-          { path: '/assistant', element: <LazyPage><AiAssistant /></LazyPage> },
-          { path: '/assistant/:conversationId', element: <LazyPage><AiAssistant /></LazyPage> },
-          { path: '/profile', element: <LazyPage><Profile /></LazyPage> },
-          { path: '/', element: <Navigate to="/dashboard" replace /> },
           {
-            element: <ProtectedRoute requiredRole="admin" />,
+            element: <SidebarLayout />,
             children: [
-              { path: '/all-users', element: <LazyPage><AllUsers /></LazyPage> },
-              { path: '/admin/create-user', element: <LazyPage><CreateUser /></LazyPage> },
+              {
+                errorElement: <RouteErrorBoundary embedded />,
+                children: [
+                  { path: '/dashboard', element: <LazyPage><Dashboard /></LazyPage> },
+                  { path: '/calculator', element: <LazyPage><Calculator /></LazyPage> },
+                  { path: '/assistant', element: <LazyPage><AiAssistant /></LazyPage> },
+                  { path: '/assistant/:conversationId', element: <LazyPage><AiAssistant /></LazyPage> },
+                  { path: '/profile', element: <LazyPage><Profile /></LazyPage> },
+                  { path: '/', element: <Navigate to="/dashboard" replace /> },
+                  {
+                    element: <ProtectedRoute requiredRole="admin" />,
+                    children: [
+                      { path: '/all-users', element: <LazyPage><AllUsers /></LazyPage> },
+                      { path: '/admin/create-user', element: <LazyPage><CreateUser /></LazyPage> },
+                    ],
+                  },
+                  {
+                    element: <ProtectedRoute requiredRole="sysadmin" />,
+                    children: [{ path: '/admin/vault', element: <LazyPage><ProductVault /></LazyPage> }],
+                  },
+                ],
+              },
             ],
           },
-          {
-            element: <ProtectedRoute requiredRole="sysadmin" />,
-            children: [{ path: '/admin/vault', element: <LazyPage><ProductVault /></LazyPage> }],
-          },
+          { path: '/quote/preview/:id', element: <LazyPage><QuotePreview /></LazyPage> },
         ],
       },
-      { path: '/quote/preview/:id', element: <LazyPage><QuotePreview /></LazyPage> },
+      { path: '*', element: <Navigate to="/login" replace /> },
     ],
   },
-  { path: '*', element: <Navigate to="/login" replace /> },
 ]);
 
 function App() {

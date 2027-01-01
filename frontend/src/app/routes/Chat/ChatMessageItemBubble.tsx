@@ -5,6 +5,7 @@ import { toast } from 'sonner';
 import { SupportFileCard } from '@/components/support/SupportFileCard';
 import type { SupportPreviewableAttachment } from '@/components/support/SupportAttachmentPreviewModal';
 import { QuoteShareCard } from '@/components/messaging/QuoteShareCard';
+import { LinkHoverPreview } from '@/components/messaging/LinkHoverPreview';
 import { getLanguageLabel } from '@/constants/languages';
 import { cn } from '@/lib/utils';
 import type { ChatMessageItem } from './types';
@@ -35,33 +36,33 @@ interface ChatMessageItemBubbleProps {
 
 const TOKEN_RE = /(https?:\/\/[^\s<>"{}|\\^`[\]]+|@[A-Za-z0-9._-]+)/g;
 
-function renderFormattedText(body: string, isMine: boolean) {
+function renderFormattedText(body: string) {
   const parts = body.split(TOKEN_RE);
   return parts.map((part, idx) => {
     if (/^https?:\/\//i.test(part)) {
+      const cleanedUrl = part.replace(/[.,!?;:)\]]+$/, '');
+      const trailing = part.slice(cleanedUrl.length);
       return (
-        <a
-          key={idx}
-          href={part}
-          target="_blank"
-          rel="noopener noreferrer"
-          className={cn(
-            'underline break-all',
-            isMine ? 'text-primary-foreground/95 hover:opacity-80' : 'text-primary hover:underline'
-          )}
-        >
-          {part}
-        </a>
+        <Fragment key={idx}>
+          <LinkHoverPreview url={cleanedUrl} side="top" align="start">
+            <a
+              href={cleanedUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-medium text-primary underline decoration-primary/60 underline-offset-2 hover:decoration-primary break-all transition-colors"
+            >
+              {cleanedUrl}
+            </a>
+          </LinkHoverPreview>
+          {trailing}
+        </Fragment>
       );
     }
     if (part.startsWith('@') && part.length > 1) {
       return (
         <span
           key={idx}
-          className={cn(
-            'rounded px-1 py-0.5 font-semibold',
-            isMine ? 'bg-white/15 text-white' : 'bg-primary/15 text-primary'
-          )}
+          className="rounded bg-primary/15 px-1 py-0.5 font-semibold text-primary"
         >
           {part}
         </span>
@@ -150,13 +151,13 @@ export function ChatMessageItemBubble({
               type="button"
               onClick={() => onJumpToMessage(message.replyTo!.id)}
               className={cn(
-                'mb-2 flex w-full flex-col rounded-lg border-l-2 px-2.5 py-1 text-left text-[11px] cursor-pointer',
+                'mb-2 flex w-full flex-col rounded-lg border-l-2 px-2.5 py-1 text-left text-[11px] cursor-pointer transition-colors',
                 isMine
-                  ? 'border-white/50 bg-black/15 text-white/90 hover:bg-black/25'
+                  ? 'border-primary bg-background/60 text-foreground/85 hover:bg-background/85'
                   : 'border-primary bg-muted/60 text-muted-foreground hover:bg-muted'
               )}
             >
-              <span className="font-semibold">{message.replyTo.senderFirstName}</span>
+              <span className="font-semibold text-foreground">{message.replyTo.senderFirstName}</span>
               <span className="truncate">
                 {message.replyTo.deleted
                   ? 'Original message deleted'
@@ -224,8 +225,8 @@ export function ChatMessageItemBubble({
                     <div
                       key={aud.id}
                       className={cn(
-                        'rounded-xl px-2.5 py-2',
-                        isMine ? 'bg-black/15' : 'bg-muted/60'
+                        'rounded-xl px-2.5 py-2 border border-border/50',
+                        isMine ? 'bg-background/60' : 'bg-muted/60'
                       )}
                     >
                       <audio controls preload="metadata" src={aud.contentUrl} className="h-8 w-56 max-w-full" />
@@ -242,17 +243,31 @@ export function ChatMessageItemBubble({
               {/* Message Text */}
               {message.body && (
                 <p className="text-sm leading-relaxed whitespace-pre-wrap break-words">
-                  {renderFormattedText(message.body, isMine)}
+                  {renderFormattedText(message.body)}
                 </p>
               )}
 
-              {/* Interactive Quote Share Card */}
-              {message.quoteCard && (
-                <QuoteShareCard
-                  card={message.quoteCard}
-                  onManageAccess={onManageQuoteShares}
-                />
-              )}
+              {/* Interactive Quote Share Cards (supports 1 or multiple live cards in a single message) */}
+              {(() => {
+                const cards =
+                  message.quoteCards && message.quoteCards.length > 0
+                    ? message.quoteCards
+                    : message.quoteCard
+                      ? [message.quoteCard]
+                      : [];
+                if (cards.length === 0) return null;
+                return (
+                  <div className="space-y-2">
+                    {cards.map((card, idx) => (
+                      <QuoteShareCard
+                        key={`${card.quoteId}-${card.shareId || idx}`}
+                        card={card}
+                        onManageAccess={onManageQuoteShares}
+                      />
+                    ))}
+                  </div>
+                );
+              })()}
 
               {/* On-demand Translation Output */}
               {translation && (
@@ -260,7 +275,7 @@ export function ChatMessageItemBubble({
                   className={cn(
                     'mt-2 rounded-xl border px-2.5 py-2 text-xs',
                     isMine
-                      ? 'border-white/20 bg-black/15 text-white/95'
+                      ? 'border-primary/25 bg-background/65 text-foreground'
                       : 'border-border bg-muted/50 text-foreground'
                   )}
                 >

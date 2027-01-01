@@ -42,6 +42,7 @@ import {
   transcribeAudioSingleFlight,
   translateMessageText,
 } from '../services/messaging/translationService';
+import { fetchLinkPreviewMetadata } from '../services/messaging/linkPreviewService';
 import { QuoteService } from '../services/quoteService';
 import { getActiveCatalog } from '../services/vaultService';
 import { renderQuotePdfBytes } from '../services/pdfService';
@@ -185,6 +186,35 @@ function mapAttachmentRow(row: Record<string, unknown>): ChatAttachmentDTO {
     contentUrl: `/api/chat/attachments/${String(row.id)}/content`,
     createdAt: String(row.created_at),
   };
+}
+
+function extractMessageQuoteRefs(
+  row: Record<string, unknown>
+): Array<{ quoteId: string; shareId: string | null }> {
+  const meta = row.quote_shares_meta;
+  if (Array.isArray(meta) && meta.length > 0) {
+    const out: Array<{ quoteId: string; shareId: string | null }> = [];
+    for (const item of meta) {
+      if (item && typeof item === 'object' && typeof (item as { quoteId?: unknown }).quoteId === 'string') {
+        const qId = String((item as { quoteId: string }).quoteId);
+        const sId =
+          typeof (item as { shareId?: unknown }).shareId === 'string'
+            ? String((item as { shareId: string }).shareId)
+            : null;
+        out.push({ quoteId: qId, shareId: sId });
+      }
+    }
+    if (out.length > 0) return out;
+  }
+  if (typeof row.quote_id === 'string') {
+    return [
+      {
+        quoteId: row.quote_id,
+        shareId: typeof row.quote_share_id === 'string' ? row.quote_share_id : null,
+      },
+    ];
+  }
+  return [];
 }
 
 /**
@@ -919,11 +949,8 @@ chatRoutes.get('/rooms/:roomId/messages', async (c) => {
       )
     );
     const quoteRefs = ordered
-      .filter((m) => typeof m.quote_id === 'string' && !m.deleted_at)
-      .map((m) => ({
-        quoteId: String(m.quote_id),
-        shareId: typeof m.quote_share_id === 'string' ? m.quote_share_id : null,
-      }));
+      .filter((m) => !m.deleted_at)
+      .flatMap((m) => extractMessageQuoteRefs(m));
 
     const [attRes, replyRes, directory, quoteCards] = await Promise.all([
       msgIds.length > 0
@@ -976,9 +1003,11 @@ chatRoutes.get('/rooms/:roomId/messages', async (c) => {
 
       const replyRaw = typeof m.reply_to_id === 'string' ? replyMap.get(m.reply_to_id) : null;
       const deleted = Boolean(m.deleted_at);
-      const qId = typeof m.quote_id === 'string' ? m.quote_id : null;
-      const qShareId = typeof m.quote_share_id === 'string' ? m.quote_share_id : null;
-      const quoteCard = !deleted && qId ? quoteCards.get(`${qId}:${qShareId || ''}`) ?? null : null;
+      const msgQuoteRefs = deleted ? [] : extractMessageQuoteRefs(m);
+      const hydratedCards = msgQuoteRefs
+        .map((ref) => quoteCards.get(`${ref.quoteId}:${ref.shareId || ''}`) ?? null)
+        .filter((card): card is ChatQuoteCardDTO => Boolean(card));
+      const quoteCard = hydratedCards[0] ?? null;
 
       return {
         id,
@@ -996,6 +1025,7 @@ chatRoutes.get('/rooms/:roomId/messages', async (c) => {
         extractedLinks: deleted ? [] : Array.isArray(m.extracted_links) ? (m.extracted_links as string[]) : [],
         attachments: deleted ? [] : attByMsg.get(id) || [],
         quoteCard,
+        quoteCards: hydratedCards,
         replyTo: replyRaw
           ? {
               id: String(replyRaw.id),
@@ -1051,7 +1081,7 @@ chatRoutes.get('/rooms/:roomId/media', async (c) => {
       .limit(80),
     adminDb
       .from('chat_messages')
-      .select('id, quote_id, quote_share_id, created_at, sender_name_snapshot')
+      .select('id, quote_id, quote_share_id, quote_shares_meta, created_at, sender_name_snapshot')
       .eq('room_id', roomId)
       .is('deleted_at', null)
       .not('quote_id', 'is', null)
@@ -1077,30 +1107,42 @@ chatRoutes.get('/rooms/:roomId/media', async (c) => {
   }
 
   const quoteMsgs = (quoteMsgRes.data || []) as Array<Record<string, unknown>>;
-  const quoteCardsMap = await hydrateQuoteCardsForViewer(
-    c.env,
-    actor,
-    quoteMsgs.map((m) => ({
-      quoteId: String(m.quote_id),
-      shareId: typeof m.quote_share_id === 'string' ? m.quote_share_id : null,
-    }))
-  );
-  const quotes = quoteMsgs
-    .map((m) => {
-      const card = quoteCardsMap.get(
-        `${String(m.quote_id)}:${typeof m.quote_share_id === 'string' ? m.quote_share_id : ''}`
-      );
-      if (!card) return null;
-      return {
+  const allRefs = quoteMsgs.flatMap((m) => extractMessageQuoteRefs(m));
+  const quoteCardsMap = await hydrateQuoteCardsForViewer(c.env, actor, allRefs);
+  const quotes: Array<{
+    messageId: string;
+    senderFirstName: string;
+    createdAt: string;
+    card: ChatQuoteCardDTO;
+  }> = [];
+  for (const m of quoteMsgs) {
+    for (const ref of extractMessageQuoteRefs(m)) {
+      const card = quoteCardsMap.get(`${ref.quoteId}:${ref.shareId || ''}`);
+      if (!card) continue;
+      quotes.push({
         messageId: String(m.id),
         senderFirstName: String(m.sender_name_snapshot || 'Teammate'),
         createdAt: String(m.created_at),
         card,
-      };
-    })
-    .filter(Boolean);
+      });
+    }
+  }
 
   return c.json({ media, files, links, quotes });
+});
+
+// GET /api/chat/link-preview?url=... — SSRF-hardened Open Graph / page metadata preview for hover cards
+chatRoutes.get('/link-preview', async (c) => {
+  const rawUrl = c.req.query('url')?.trim() || '';
+  if (!rawUrl || rawUrl.length > 2048) {
+    return c.json({ error: 'Invalid URL' }, 400);
+  }
+  const preview = await fetchLinkPreviewMetadata(rawUrl);
+  if (!preview) {
+    return c.json({ error: 'URL is not allowed for preview' }, 400);
+  }
+  c.header('Cache-Control', 'private, max-age=1800');
+  return c.json({ preview });
 });
 
 // POST /api/chat/attachments/init — creates pending R2 attachment row after quota & MIME validation
@@ -1474,257 +1516,306 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
       }
     }
 
-    let linkedQuoteId: string | null = null;
-    let linkedShareId: string | null = null;
+    // Merge legacy singular quoteShare + multi quoteShares (max 5 unique quoteId+mode pairs per message)
+    const rawRequestedShares = [
+      ...(parsed.quoteShares ?? []),
+      ...(parsed.quoteShare ? [parsed.quoteShare] : []),
+    ];
+    const requestedShares: typeof rawRequestedShares = [];
+    const seenShareKeys = new Set<string>();
+    for (const item of rawRequestedShares) {
+      const k = `${item.quoteId}:${item.mode}`;
+      if (seenShareKeys.has(k)) continue;
+      seenShareKeys.add(k);
+      requestedShares.push(item);
+      if (requestedShares.length >= 5) break;
+    }
+
+    const liveQuoteEntries: Array<{ quoteId: string; shareId: string | null; title: string }> = [];
     const extraPdfAttachmentIds: string[] = [];
-    let sharedQuoteTitle: string | null = null;
+    const extraPdfStorageKeys: string[] = [];
+    const sharedQuoteTitles: string[] = [];
 
-    if (parsed.quoteShare) {
-      const qs = parsed.quoteShare;
-      const hydrated = await QuoteService.getQuoteHydrated(c.env, actor, qs.quoteId);
-      if (!hydrated) {
-        return c.json({ error: 'Quote not found or you do not have permission to share it' }, 404);
-      }
-      sharedQuoteTitle =
-        hydrated.quote.quoteName || hydrated.quote.customerName || `#${hydrated.quote.id.slice(0, 8)}`;
-
+    if (requestedShares.length > 0) {
       const isAdmin = hasRoleAtLeast(actor.role, 'admin');
       const targetUserIds = roomMemberIds.filter((uid) => uid !== actor.userId);
-      const quoteSeries = Array.from(
-        new Set(
-          hydrated.options
-            .map((o) => o.config.activeSeries)
-            .filter((s): s is 'Capri' | 'Amalfi' => s === 'Capri' || s === 'Amalfi')
-        )
-      );
+      let cachedDir: Map<string, ChatDirectoryUser> | null = null;
+      const getDir = async () => {
+        if (!cachedDir) cachedDir = await loadDirectory(c.env, actor.userId);
+        return cachedDir;
+      };
+      let activeCatalog: Awaited<ReturnType<typeof getActiveCatalog>> | null = null;
+      let runningQuota24h: number | null = null;
 
-      if (qs.mode === 'pdf_snapshot') {
-        if (!c.env.CHAT_MEDIA_BUCKET) {
-          return c.json({ error: 'Chat storage unavailable for PDF snapshot' }, 503);
-        }
-        // B3: Block read-only viewers from re-sharing revocable quotes as permanent PDFs
-        if (!hydrated.canEdit && !isAdmin) {
-          return c.json(
-            { error: 'Only the quote owner, assignee, or an Admin can attach a PDF snapshot of this quote.' },
-            403
+      try {
+        for (const qs of requestedShares) {
+          const hydrated = await QuoteService.getQuoteHydrated(c.env, actor, qs.quoteId);
+          if (!hydrated) {
+            return c.json({ error: 'Quote not found or you do not have permission to share it' }, 404);
+          }
+          const quoteTitle =
+            hydrated.quote.quoteName || hydrated.quote.customerName || `#${hydrated.quote.id.slice(0, 8)}`;
+          sharedQuoteTitles.push(quoteTitle);
+
+          const quoteSeries = Array.from(
+            new Set(
+              hydrated.options
+                .map((o) => o.config.activeSeries)
+                .filter((s): s is 'Capri' | 'Amalfi' => s === 'Capri' || s === 'Amalfi')
+            )
           );
-        }
-        // B3: Block regular users from leaking cross-series quotes via PDF snapshot
-        if (!isAdmin && quoteSeries.length > 0 && targetUserIds.length > 0) {
-          const dir = await loadDirectory(c.env, actor.userId);
-          const blockedRecipients = targetUserIds.filter((uid) => {
-            const u = dir.get(uid);
-            if (!u) return true;
-            if (u.role === 'sysadmin') return false;
-            return !quoteSeries.every((s) => u.allowedSeries.includes(s));
-          });
-          if (blockedRecipients.length > 0) {
-            return c.json(
-              {
-                error:
-                  'Sharing a quote PDF with teammates outside its product series requires an Admin or SysAdmin.',
-                code: 'CROSS_SERIES_PDF_REQUIRES_ADMIN',
-              },
-              403
-            );
-          }
-        }
-        // M8: Enforce PDF_RATE_LIMITER & 24h chat upload quota
-        if (c.env.PDF_RATE_LIMITER) {
-          const ok = (await c.env.PDF_RATE_LIMITER.limit({ key: `pdf:u:${actor.userId}` })).success;
-          if (!ok) {
-            c.header('Retry-After', '30');
-            return c.json({ error: 'Too many PDF requests. Please slow down.' }, 429);
-          }
-        }
-        const used24h = await getUserDailyChatUploadBytes(c.env, actor.userId);
-        if (used24h >= MAX_DAILY_CHAT_UPLOAD_BYTES) {
-          return c.json({ error: 'Daily chat upload quota (100 MB / 24h) reached.' }, 429);
-        }
 
-        if (hydrated.options.length > PDF_CHUNK_THRESHOLD) {
-          return c.json(
-            {
-              error: `This quote has ${hydrated.options.length} options (above the ${PDF_CHUNK_THRESHOLD}-option chat PDF snapshot limit). Share a Live Quote Card instead or download the PDF from Quote Preview.`,
-            },
-            400
-          );
-        }
-
-        const activeCatalog = await getActiveCatalog(c.env);
-        let salesRepName: string | undefined;
-        if (hydrated.quote.assignedTo) {
-          try {
-            const rep = await fetchUserProfile(c.env, hydrated.quote.assignedTo, { bypassCache: true });
-            if (rep.fullName) salesRepName = rep.fullName;
-          } catch {
-            // ignore
-          }
-        }
-
-        const origin = new URL(c.req.url).origin;
-        const { pdfResponse } = await renderQuotePdfBytes(
-          c.env,
-          {
-            quoteId: hydrated.quote.id,
-            quoteName: hydrated.quote.quoteName || undefined,
-            customerName: hydrated.quote.customerName || undefined,
-            email: hydrated.quote.email || undefined,
-            phone: hydrated.quote.phone || undefined,
-            address: hydrated.quote.address || undefined,
-            city: hydrated.quote.city || undefined,
-            province: hydrated.quote.province || undefined,
-            postalCode: hydrated.quote.postalCode || undefined,
-            notes: hydrated.quote.notes || undefined,
-            date: formatTorontoDate(),
-            hstRate: activeCatalog.rates.hstRate,
-            catalogVersion: hydrated.catalogVersion,
-            options: hydrated.options,
-            grandTotal: hydrated.liveTotal,
-            includePricing: qs.includePricing,
-            salesRepName,
-          },
-          c.get('requestId'),
-          origin,
-          getWaitUntil(c)
-        );
-
-        const pdfBytes = await pdfResponse.arrayBuffer();
-        const pdfAttId = crypto.randomUUID();
-        const safeName = sanitizeAttachmentFileName(
-          `${qs.includePricing ? 'Quote' : 'TechSpecs'}_${sharedQuoteTitle}.pdf`
-        );
-        const storageKey = `chat/${roomId}/${pdfAttId}.pdf`;
-
-        await c.env.CHAT_MEDIA_BUCKET.put(storageKey, pdfBytes, {
-          httpMetadata: { contentType: 'application/pdf' },
-          customMetadata: { attachmentId: pdfAttId, roomId, uploaderId: actor.userId, quoteId: qs.quoteId },
-        });
-
-        const { error: pdfAttErr } = await adminDb.from('chat_attachments').insert({
-          id: pdfAttId,
-          room_id: roomId,
-          uploader_id: actor.userId,
-          storage_key: storageKey,
-          file_name: safeName,
-          mime_type: 'application/pdf',
-          kind: 'pdf',
-          size_bytes: pdfBytes.byteLength,
-          status: 'uploaded',
-        });
-        if (pdfAttErr) {
-          await c.env.CHAT_MEDIA_BUCKET.delete(storageKey).catch(() => {});
-          throw pdfAttErr;
-        }
-        extraPdfAttachmentIds.push(pdfAttId);
-      } else {
-        // mode === 'live_card'
-        linkedQuoteId = qs.quoteId;
-        if (qs.grantReadAccess) {
-          const isOwnerOrAssignee =
-            hydrated.quote.createdBy === actor.userId || hydrated.quote.assignedTo === actor.userId;
-
-          if (!isAdmin && !isOwnerOrAssignee) {
-            return c.json(
-              { error: 'Only the quote owner, assignee, or an Admin can grant read-only access.' },
-              403
-            );
-          }
-
-          if (!isAdmin && quoteSeries.length > 0 && targetUserIds.length > 0) {
-            const dir = await loadDirectory(c.env, actor.userId);
-            const blockedRecipients = targetUserIds.filter((uid) => {
-              const u = dir.get(uid);
-              if (!u) return true;
-              if (u.role === 'sysadmin') return false;
-              return !quoteSeries.every((s) => u.allowedSeries.includes(s));
-            });
-            if (blockedRecipients.length > 0) {
+          if (qs.mode === 'pdf_snapshot') {
+            if (!c.env.CHAT_MEDIA_BUCKET) {
+              return c.json({ error: 'Chat storage unavailable for PDF snapshot' }, 503);
+            }
+            if (!hydrated.canEdit && !isAdmin) {
               return c.json(
-                {
-                  error:
-                    'Cross-series live read access requires an Admin or SysAdmin. Ask an Admin to share live access.',
-                  code: 'CROSS_SERIES_GRANT_REQUIRES_ADMIN',
-                },
+                { error: 'Only the quote owner, assignee, or an Admin can attach a PDF snapshot of this quote.' },
                 403
               );
             }
-          }
-
-          const actorFirst = extractFirstName(actor.fullName, actor.email, actor.role);
-          if (access.room.type === 'dm') {
-            const recipientId = targetUserIds[0];
-            if (recipientId) {
-              const { data: createdShare, error: shareErr } = await adminDb
-                .from('quote_read_shares')
-                .insert({
-                  quote_id: qs.quoteId,
-                  scope_type: 'user',
-                  grantee_user_id: recipientId,
-                  room_id: roomId,
-                  granted_by: actor.userId,
-                  granted_by_name_snapshot: actorFirst,
-                })
-                .select('id')
-                .maybeSingle();
-
-              if (shareErr?.code === '23505') {
-                const { data: existingShare } = await adminDb
-                  .from('quote_read_shares')
-                  .select('id')
-                  .eq('quote_id', qs.quoteId)
-                  .eq('scope_type', 'user')
-                  .eq('grantee_user_id', recipientId)
-                  .is('revoked_at', null)
-                  .maybeSingle();
-                linkedShareId = existingShare?.id ? String(existingShare.id) : null;
-              } else if (shareErr) {
-                throw shareErr;
-              } else if (createdShare?.id) {
-                linkedShareId = String(createdShare.id);
+            if (!isAdmin && quoteSeries.length > 0 && targetUserIds.length > 0) {
+              const dir = await getDir();
+              const blockedRecipients = targetUserIds.filter((uid) => {
+                const u = dir.get(uid);
+                if (!u) return true;
+                if (u.role === 'sysadmin') return false;
+                return !quoteSeries.every((s) => u.allowedSeries.includes(s));
+              });
+              if (blockedRecipients.length > 0) {
+                return c.json(
+                  {
+                    error:
+                      'Sharing a quote PDF with teammates outside its product series requires an Admin or SysAdmin.',
+                    code: 'CROSS_SERIES_PDF_REQUIRES_ADMIN',
+                  },
+                  403
+                );
               }
             }
-          } else {
-            const { data: createdShare, error: shareErr } = await adminDb
-              .from('quote_read_shares')
-              .insert({
-                quote_id: qs.quoteId,
-                scope_type: 'room',
-                room_id: roomId,
-                granted_by: actor.userId,
-                granted_by_name_snapshot: actorFirst,
-              })
-              .select('id')
-              .maybeSingle();
-
-            if (shareErr?.code === '23505') {
-              const { data: existingShare } = await adminDb
-                .from('quote_read_shares')
-                .select('id')
-                .eq('quote_id', qs.quoteId)
-                .eq('scope_type', 'room')
-                .eq('room_id', roomId)
-                .is('revoked_at', null)
-                .maybeSingle();
-              linkedShareId = existingShare?.id ? String(existingShare.id) : null;
-            } else if (shareErr) {
-              throw shareErr;
-            } else if (createdShare?.id) {
-              linkedShareId = String(createdShare.id);
+            if (c.env.PDF_RATE_LIMITER) {
+              const ok = (await c.env.PDF_RATE_LIMITER.limit({ key: `pdf:u:${actor.userId}` })).success;
+              if (!ok) {
+                c.header('Retry-After', '30');
+                return c.json({ error: 'Too many PDF requests. Please slow down.' }, 429);
+              }
             }
-          }
+            if (runningQuota24h === null) {
+              runningQuota24h = await getUserDailyChatUploadBytes(c.env, actor.userId);
+            }
+            if (runningQuota24h >= MAX_DAILY_CHAT_UPLOAD_BYTES) {
+              return c.json({ error: 'Daily chat upload quota (100 MB / 24h) reached.' }, 429);
+            }
 
-          logJson('info', {
-            requestId: c.get('requestId'),
-            event: 'quote_read_share_granted',
-            quoteId: qs.quoteId,
-            shareId: linkedShareId,
-            roomId,
-            actorUserId: actor.userId,
-          });
+            if (hydrated.options.length > PDF_CHUNK_THRESHOLD) {
+              return c.json(
+                {
+                  error: `Quote "${quoteTitle}" has ${hydrated.options.length} options (above the ${PDF_CHUNK_THRESHOLD}-option chat PDF snapshot limit). Share a Live Quote Card instead or download the PDF from Quote Preview.`,
+                },
+                400
+              );
+            }
+
+            if (!activeCatalog) activeCatalog = await getActiveCatalog(c.env);
+            let salesRepName: string | undefined;
+            if (hydrated.quote.assignedTo) {
+              try {
+                const rep = await fetchUserProfile(c.env, hydrated.quote.assignedTo, { bypassCache: true });
+                if (rep.fullName) salesRepName = rep.fullName;
+              } catch {
+                // ignore
+              }
+            }
+
+            const origin = new URL(c.req.url).origin;
+            const { pdfResponse } = await renderQuotePdfBytes(
+              c.env,
+              {
+                quoteId: hydrated.quote.id,
+                quoteName: hydrated.quote.quoteName || undefined,
+                customerName: hydrated.quote.customerName || undefined,
+                email: hydrated.quote.email || undefined,
+                phone: hydrated.quote.phone || undefined,
+                address: hydrated.quote.address || undefined,
+                city: hydrated.quote.city || undefined,
+                province: hydrated.quote.province || undefined,
+                postalCode: hydrated.quote.postalCode || undefined,
+                notes: hydrated.quote.notes || undefined,
+                date: formatTorontoDate(),
+                hstRate: activeCatalog.rates.hstRate,
+                catalogVersion: hydrated.catalogVersion,
+                options: hydrated.options,
+                grandTotal: hydrated.liveTotal,
+                includePricing: qs.includePricing,
+                salesRepName,
+              },
+              c.get('requestId'),
+              origin,
+              getWaitUntil(c)
+            );
+
+            const pdfBytes = await pdfResponse.arrayBuffer();
+            const pdfAttId = crypto.randomUUID();
+            const safeName = sanitizeAttachmentFileName(
+              `${qs.includePricing ? 'Quote' : 'TechSpecs'}_${quoteTitle}.pdf`
+            );
+            const storageKey = `chat/${roomId}/${pdfAttId}.pdf`;
+
+            await c.env.CHAT_MEDIA_BUCKET.put(storageKey, pdfBytes, {
+              httpMetadata: { contentType: 'application/pdf' },
+              customMetadata: { attachmentId: pdfAttId, roomId, uploaderId: actor.userId, quoteId: qs.quoteId },
+            });
+            extraPdfStorageKeys.push(storageKey);
+
+            const { error: pdfAttErr } = await adminDb.from('chat_attachments').insert({
+              id: pdfAttId,
+              room_id: roomId,
+              uploader_id: actor.userId,
+              storage_key: storageKey,
+              file_name: safeName,
+              mime_type: 'application/pdf',
+              kind: 'pdf',
+              size_bytes: pdfBytes.byteLength,
+              status: 'uploaded',
+            });
+            if (pdfAttErr) throw pdfAttErr;
+            runningQuota24h += pdfBytes.byteLength;
+            extraPdfAttachmentIds.push(pdfAttId);
+          } else {
+            // mode === 'live_card'
+            let thisShareId: string | null = null;
+            if (qs.grantReadAccess) {
+              const isOwnerOrAssignee =
+                hydrated.quote.createdBy === actor.userId || hydrated.quote.assignedTo === actor.userId;
+
+              if (!isAdmin && !isOwnerOrAssignee) {
+                return c.json(
+                  { error: 'Only the quote owner, assignee, or an Admin can grant read-only access.' },
+                  403
+                );
+              }
+
+              if (!isAdmin && quoteSeries.length > 0 && targetUserIds.length > 0) {
+                const dir = await getDir();
+                const blockedRecipients = targetUserIds.filter((uid) => {
+                  const u = dir.get(uid);
+                  if (!u) return true;
+                  if (u.role === 'sysadmin') return false;
+                  return !quoteSeries.every((s) => u.allowedSeries.includes(s));
+                });
+                if (blockedRecipients.length > 0) {
+                  return c.json(
+                    {
+                      error:
+                        'Cross-series live read access requires an Admin or SysAdmin. Ask an Admin to share live access.',
+                      code: 'CROSS_SERIES_GRANT_REQUIRES_ADMIN',
+                    },
+                    403
+                  );
+                }
+              }
+
+              const actorFirst = extractFirstName(actor.fullName, actor.email, actor.role);
+              if (access.room.type === 'dm') {
+                const recipientId = targetUserIds[0];
+                if (recipientId) {
+                  const { data: createdShare, error: shareErr } = await adminDb
+                    .from('quote_read_shares')
+                    .insert({
+                      quote_id: qs.quoteId,
+                      scope_type: 'user',
+                      grantee_user_id: recipientId,
+                      room_id: roomId,
+                      granted_by: actor.userId,
+                      granted_by_name_snapshot: actorFirst,
+                    })
+                    .select('id')
+                    .maybeSingle();
+
+                  if (shareErr?.code === '23505') {
+                    const { data: existingShare } = await adminDb
+                      .from('quote_read_shares')
+                      .select('id')
+                      .eq('quote_id', qs.quoteId)
+                      .eq('scope_type', 'user')
+                      .eq('grantee_user_id', recipientId)
+                      .is('revoked_at', null)
+                      .maybeSingle();
+                    thisShareId = existingShare?.id ? String(existingShare.id) : null;
+                  } else if (shareErr) {
+                    throw shareErr;
+                  } else if (createdShare?.id) {
+                    thisShareId = String(createdShare.id);
+                  }
+                }
+              } else {
+                const { data: createdShare, error: shareErr } = await adminDb
+                  .from('quote_read_shares')
+                  .insert({
+                    quote_id: qs.quoteId,
+                    scope_type: 'room',
+                    room_id: roomId,
+                    granted_by: actor.userId,
+                    granted_by_name_snapshot: actorFirst,
+                  })
+                  .select('id')
+                  .maybeSingle();
+
+                if (shareErr?.code === '23505') {
+                  const { data: existingShare } = await adminDb
+                    .from('quote_read_shares')
+                    .select('id')
+                    .eq('quote_id', qs.quoteId)
+                    .eq('scope_type', 'room')
+                    .eq('room_id', roomId)
+                    .is('revoked_at', null)
+                    .maybeSingle();
+                  thisShareId = existingShare?.id ? String(existingShare.id) : null;
+                } else if (shareErr) {
+                  throw shareErr;
+                } else if (createdShare?.id) {
+                  thisShareId = String(createdShare.id);
+                }
+              }
+
+              logJson('info', {
+                requestId: c.get('requestId'),
+                event: 'quote_read_share_granted',
+                quoteId: qs.quoteId,
+                shareId: thisShareId,
+                roomId,
+                actorUserId: actor.userId,
+              });
+            }
+
+            liveQuoteEntries.push({
+              quoteId: qs.quoteId,
+              shareId: thisShareId,
+              title: quoteTitle,
+            });
+          }
         }
+      } catch (shareLoopErr) {
+        // Roll back any PDF snapshots already written to R2/DB during this loop
+        await Promise.all(
+          extraPdfStorageKeys.map((k) => c.env.CHAT_MEDIA_BUCKET?.delete(k).catch(() => {}))
+        );
+        if (extraPdfAttachmentIds.length > 0) {
+          await adminDb.from('chat_attachments').update({ status: 'deleted' }).in('id', extraPdfAttachmentIds);
+        }
+        throw shareLoopErr;
       }
     }
+
+    const linkedQuoteId = liveQuoteEntries[0]?.quoteId ?? null;
+    const linkedShareId = liveQuoteEntries[0]?.shareId ?? null;
+    const quoteSharesMeta = liveQuoteEntries.map((e) => ({ quoteId: e.quoteId, shareId: e.shareId }));
+    const grantedLiveEntries = liveQuoteEntries.filter((e) => Boolean(e.shareId));
+    const sharedQuoteSummary =
+      sharedQuoteTitles.length > 1
+        ? `${sharedQuoteTitles[0]} (+${sharedQuoteTitles.length - 1} more)`
+        : sharedQuoteTitles[0] || null;
 
     const allAttachIds = [...attachmentIds, ...extraPdfAttachmentIds];
     const extractedLinks = extractSafeLinks(parsed.body);
@@ -1741,6 +1832,7 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
         reply_to_id: verifiedReplyToId,
         quote_id: linkedQuoteId,
         quote_share_id: linkedShareId,
+        quote_shares_meta: quoteSharesMeta,
         mentioned_user_ids: mentionedUserIds,
         extracted_links: extractedLinks,
         has_media: allAttachIds.length > 0,
@@ -1767,11 +1859,14 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
       }
     }
 
-    if (linkedShareId) {
+    const grantedShareIds = grantedLiveEntries
+      .map((e) => e.shareId)
+      .filter((s): s is string => Boolean(s));
+    if (grantedShareIds.length > 0) {
       await adminDb
         .from('quote_read_shares')
         .update({ message_id: insertedMsg.id })
-        .eq('id', linkedShareId)
+        .in('id', grantedShareIds)
         .is('message_id', null);
     }
 
@@ -1790,7 +1885,7 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
       access.room.type === 'group' ? String(access.room.name || 'Group Chat') : senderFirstName;
     const snippet =
       parsed.body.trim().slice(0, 140) ||
-      (linkedQuoteId ? `Shared quote: ${sharedQuoteTitle || 'Quote'}` : 'Sent an attachment');
+      (sharedQuoteSummary ? `Shared quote: ${sharedQuoteSummary}` : 'Sent an attachment');
 
     const notificationBatch: PersonalNotificationInput[] = recipients.map((uid) => {
       if (mentionedSet.has(uid)) {
@@ -1807,17 +1902,21 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
           countsTowardBadge: true,
         };
       }
-      if (linkedShareId && linkedQuoteId) {
+      if (grantedLiveEntries.length > 0) {
+        const primary = grantedLiveEntries[0];
         return {
           recipientUserId: uid,
           actorUserId: actor.userId,
           actorName: senderFirstName,
           category: 'quote_shared',
-          title: `${senderFirstName} shared a quote with you`,
-          body: sharedQuoteTitle || snippet,
+          title:
+            grantedLiveEntries.length > 1
+              ? `${senderFirstName} shared ${grantedLiveEntries.length} quotes with you`
+              : `${senderFirstName} shared a quote with you`,
+          body: sharedQuoteSummary || snippet,
           deepLink: `/chat/${roomId}?msg=${insertedMsg.id}`,
           entityType: 'quote',
-          entityId: linkedQuoteId,
+          entityId: primary.quoteId,
           countsTowardBadge: true,
         };
       }
@@ -1853,21 +1952,19 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
           }
         ),
         emitPersonalNotificationsBatch(c.env, notificationBatch),
-        ...(linkedShareId && linkedQuoteId
-          ? [
-              emitGlobalActivity(c.env, {
-                audience: 'admin',
-                category: 'quote_shared',
-                actorUserId: actor.userId,
-                actorName: senderFirstName,
-                title: `${senderFirstName} granted read-only quote access`,
-                body: `${sharedQuoteTitle || 'Quote'} shared in ${access.room.type === 'group' ? `group "${roomTitle}"` : 'a direct message'}.`,
-                deepLink: `/calculator?quoteId=${linkedQuoteId}`,
-                entityType: 'quote',
-                entityId: linkedQuoteId,
-              }),
-            ]
-          : []),
+        ...grantedLiveEntries.map((entry) =>
+          emitGlobalActivity(c.env, {
+            audience: 'admin',
+            category: 'quote_shared',
+            actorUserId: actor.userId,
+            actorName: senderFirstName,
+            title: `${senderFirstName} granted read-only quote access`,
+            body: `${entry.title} shared in ${access.room.type === 'group' ? `group "${roomTitle}"` : 'a direct message'}.`,
+            deepLink: `/calculator?quoteId=${entry.quoteId}`,
+            entityType: 'quote',
+            entityId: entry.quoteId,
+          })
+        ),
       ]);
     })();
 

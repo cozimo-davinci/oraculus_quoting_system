@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { DropdownMenu } from 'radix-ui';
 import {
   Check,
@@ -25,6 +25,7 @@ import { Button } from '@/components/ui/button';
 import { Textarea } from '@/components/ui/textarea';
 import { VoiceNote } from '@/components/ui/viora/voice-note';
 import { SupportFileCard } from '@/components/support/SupportFileCard';
+import { LinkHoverPreview } from '@/components/messaging/LinkHoverPreview';
 import type { SupportPreviewableAttachment } from '@/components/support/SupportAttachmentPreviewModal';
 import { getFileTypeMeta } from '@/lib/fileTypeMeta';
 import { getLanguageLabel } from '@/constants/languages';
@@ -92,6 +93,34 @@ interface SupportMessageBubbleProps {
   onToggleTranslationVisibility: (messageId: string) => void;
   onJumpToMessage?: (messageId: string) => void;
   onPreviewAttachments?: (items: SupportPreviewableAttachment[], startIndex: number) => void;
+}
+
+const SUPPORT_URL_SPLIT_RE = /(https?:\/\/[^\s<>"{}|\\^`[\]]+)/g;
+
+function renderSupportBodyWithLinks(body: string) {
+  const parts = body.split(SUPPORT_URL_SPLIT_RE);
+  return parts.map((part, idx) => {
+    if (/^https?:\/\//i.test(part)) {
+      const cleanedUrl = part.replace(/[.,!?;:)\]]+$/, '');
+      const trailing = part.slice(cleanedUrl.length);
+      return (
+        <Fragment key={idx}>
+          <LinkHoverPreview url={cleanedUrl} side="top" align="start">
+            <a
+              href={cleanedUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="font-medium text-primary underline decoration-primary/60 underline-offset-2 hover:decoration-primary break-all transition-colors"
+            >
+              {cleanedUrl}
+            </a>
+          </LinkHoverPreview>
+          {trailing}
+        </Fragment>
+      );
+    }
+    return <Fragment key={idx}>{part}</Fragment>;
+  });
 }
 
 export function SupportMessageBubble({
@@ -413,7 +442,7 @@ export function SupportMessageBubble({
                     imageAttachments.length > 0 && 'px-1 pb-0.5'
                   )}
                 >
-                  {message.body}
+                  {renderSupportBodyWithLinks(message.body)}
                 </div>
               )}
             </>

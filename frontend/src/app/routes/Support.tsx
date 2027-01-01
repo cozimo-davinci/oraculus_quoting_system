@@ -56,6 +56,8 @@ import {
 } from '@/components/support/SupportMessageBubble';
 import { SupportSharedMediaDialog } from '@/components/support/SupportSharedMediaDialog';
 import { SupportFileCard } from '@/components/support/SupportFileCard';
+import { ComposerLinkChip } from '@/components/messaging/LinkHoverPreview';
+import { extractComposerLinks } from '@/lib/extractLinks';
 import {
   SupportAttachmentPreviewModal,
   type SupportPreviewableAttachment,
@@ -1274,6 +1276,18 @@ export default function Support() {
                       })}
                     </div>
                   )}
+
+                  {(() => {
+                    const detectedLinks = extractComposerLinks(draftBody);
+                    if (detectedLinks.length === 0) return null;
+                    return (
+                      <div className="flex flex-wrap items-center gap-1.5 px-4 pt-2.5 pb-1.5 border-b border-border/40 bg-muted/15">
+                        {detectedLinks.map((url) => (
+                          <ComposerLinkChip key={url} url={url} />
+                        ))}
+                      </div>
+                    );
+                  })()}
 
                   <div className="px-4 pt-3 pb-1.5">
                     <textarea

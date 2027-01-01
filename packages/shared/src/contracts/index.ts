@@ -865,24 +865,30 @@ export const ChatUpdateGroupSchema = z.object({
   transferOwnerId: z.string().uuid().optional(),
 });
 
+export const ChatQuoteShareInputSchema = z.object({
+  quoteId: z.string().uuid(),
+  mode: z.enum(['live_card', 'pdf_snapshot']),
+  grantReadAccess: z.boolean().optional().default(false),
+  includePricing: z.boolean().optional().default(true),
+});
+
+export type ChatQuoteShareInput = z.infer<typeof ChatQuoteShareInputSchema>;
+
 export const ChatSendMessageSchema = z
   .object({
     body: z.string().trim().max(4000).optional().default(''),
     replyToId: z.string().uuid().optional().nullable(),
     attachmentIds: z.array(z.string().uuid()).max(6).optional().default([]),
     mentionedUserIds: z.array(z.string().uuid()).max(25).optional().default([]),
-    quoteShare: z
-      .object({
-        quoteId: z.string().uuid(),
-        mode: z.enum(['live_card', 'pdf_snapshot']),
-        grantReadAccess: z.boolean().optional().default(false),
-        includePricing: z.boolean().optional().default(true),
-      })
-      .optional()
-      .nullable(),
+    quoteShare: ChatQuoteShareInputSchema.optional().nullable(),
+    quoteShares: z.array(ChatQuoteShareInputSchema).max(5).optional().default([]),
   })
   .refine(
-    (d) => d.body.length > 0 || d.attachmentIds.length > 0 || Boolean(d.quoteShare),
+    (d) =>
+      d.body.length > 0 ||
+      d.attachmentIds.length > 0 ||
+      Boolean(d.quoteShare) ||
+      d.quoteShares.length > 0,
     { message: 'Message must include text, an attachment, or a shared quote' }
   );
 
@@ -1006,6 +1012,17 @@ export interface ChatAttachmentDTO {
   detectedLang: string | null;
   contentUrl: string;
   createdAt: string;
+}
+
+export interface LinkPreviewDTO {
+  url: string;
+  hostname: string;
+  pathname: string;
+  title: string;
+  description: string | null;
+  image: string | null;
+  siteName: string | null;
+  favicon: string | null;
 }
 
 export interface RealtimeHubEvent {

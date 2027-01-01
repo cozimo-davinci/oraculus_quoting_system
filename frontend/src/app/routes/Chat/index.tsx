@@ -67,6 +67,8 @@ import {
   type SelectedQuoteSharePayload,
 } from '@/components/messaging/ShareQuoteDialog';
 import { ManageQuoteSharesDialog } from '@/components/messaging/ManageQuoteSharesDialog';
+import { ComposerLinkChip } from '@/components/messaging/LinkHoverPreview';
+import { extractComposerLinks } from '@/lib/extractLinks';
 import { cn } from '@/lib/utils';
 import {
   GroupInfoDialog,
@@ -161,7 +163,7 @@ export default function TeamChatPage() {
   const [editingMsg, setEditingMsg] = useState<ChatMessageItem | null>(null);
   const [deleteConfirmMsg, setDeleteConfirmMsg] = useState<ChatMessageItem | null>(null);
   const [pendingAttachments, setPendingAttachments] = useState<UploadedChatAttachment[]>([]);
-  const [pendingQuoteShare, setPendingQuoteShare] = useState<SelectedQuoteSharePayload | null>(null);
+  const [pendingQuoteShares, setPendingQuoteShares] = useState<SelectedQuoteSharePayload[]>([]);
   const [mentionedIds, setMentionedIds] = useState<string[]>([]);
   const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
   const [isUploading, setIsUploading] = useState(false);
@@ -289,7 +291,7 @@ export default function TeamChatPage() {
     setEditingMsg(null);
     setDeleteConfirmMsg(null);
     setPendingAttachments([]);
-    setPendingQuoteShare(null);
+    setPendingQuoteShares([]);
     setMentionedIds([]);
     setMentionActiveIdx(0);
     setInChatSearch('');
@@ -560,14 +562,12 @@ export default function TeamChatPage() {
         replyToId: replyTo?.id ?? null,
         attachmentIds: pendingAttachments.map((a) => a.id),
         mentionedUserIds: activeMentionIds,
-        quoteShare: pendingQuoteShare
-          ? {
-              quoteId: pendingQuoteShare.quoteId,
-              mode: pendingQuoteShare.mode,
-              grantReadAccess: pendingQuoteShare.grantReadAccess,
-              includePricing: pendingQuoteShare.includePricing,
-            }
-          : null,
+        quoteShares: pendingQuoteShares.map((q) => ({
+          quoteId: q.quoteId,
+          mode: q.mode,
+          grantReadAccess: q.grantReadAccess,
+          includePricing: q.includePricing,
+        })),
       });
     },
     onSuccess: () => {
@@ -580,7 +580,7 @@ export default function TeamChatPage() {
         });
         return [];
       });
-      setPendingQuoteShare(null);
+      setPendingQuoteShares([]);
       setMentionedIds([]);
       setMentionActiveIdx(0);
       if (textareaRef.current) {
@@ -784,6 +784,11 @@ export default function TeamChatPage() {
     }
   };
 
+  const detectedComposerLinks = useMemo(
+    () => extractComposerLinks(composerText),
+    [composerText]
+  );
+
   const showRoomList = !isMobile || !channelId;
   const showChatPane = !isMobile || Boolean(channelId);
   const canSend =
@@ -792,7 +797,9 @@ export default function TeamChatPage() {
     !isRecording &&
     (editingMsg
       ? composerText.trim().length > 0 && composerText.trim() !== editingMsg.body.trim()
-      : composerText.trim().length > 0 || pendingAttachments.length > 0 || Boolean(pendingQuoteShare));
+      : composerText.trim().length > 0 ||
+        pendingAttachments.length > 0 ||
+        pendingQuoteShares.length > 0);
 
   return (
     <div
@@ -1272,8 +1279,8 @@ export default function TeamChatPage() {
                     </div>
                   )}
 
-                  {/* Staged Rounded-Square File & Quote Cards (consistent with Support Chat) */}
-                  {(pendingAttachments.length > 0 || pendingQuoteShare) && (() => {
+                  {/* Staged Rounded-Square File & Quote Cards (consistent with Support Chat; supports multiple mixed quotes) */}
+                  {(pendingAttachments.length > 0 || pendingQuoteShares.length > 0) && (() => {
                     const pendingPreviewables: SupportPreviewableAttachment[] = pendingAttachments
                       .filter((item) => item.kind !== 'audio' && Boolean(item.previewUrl))
                       .map((item) => ({
@@ -1287,34 +1294,37 @@ export default function TeamChatPage() {
 
                     return (
                       <div className="flex flex-wrap gap-2.5 px-4 pt-3 pb-2.5 border-b border-border/50 bg-muted/20">
-                        {pendingQuoteShare &&
-                          (pendingQuoteShare.mode === 'pdf_snapshot' ? (
+                        {pendingQuoteShares.map((q) => {
+                          const shareKey = `${q.quoteId}:${q.mode}`;
+                          const removeThisQuote = () =>
+                            setPendingQuoteShares((prev) =>
+                              prev.filter((item) => `${item.quoteId}:${item.mode}` !== shareKey)
+                            );
+                          return q.mode === 'pdf_snapshot' ? (
                             <SupportFileCard
-                              fileName={`${pendingQuoteShare.quoteName}.pdf`}
+                              key={shareKey}
+                              fileName={`${q.quoteName}.pdf`}
                               mimeType="application/pdf"
                               sizeBytes={0}
-                              subtitle={pendingQuoteShare.includePricing ? 'Static PDF · Priced' : 'Static PDF · No Price'}
+                              subtitle={q.includePricing ? 'Static PDF · Priced' : 'Static PDF · No Price'}
                               variant="composer"
                               onPreview={() => {
-                                const qs = pendingQuoteShare.includePricing ? '' : '?pricing=false';
+                                const qs = q.includePricing ? '' : '?pricing=false';
                                 window.open(
-                                  `/quote/preview/${encodeURIComponent(pendingQuoteShare.quoteId)}${qs}`,
+                                  `/quote/preview/${encodeURIComponent(q.quoteId)}${qs}`,
                                   '_blank',
                                   'noopener,noreferrer'
                                 );
                               }}
-                              onRemove={() => setPendingQuoteShare(null)}
+                              onRemove={removeThisQuote}
                             />
                           ) : (
                             <SupportFileCard
-                              fileName={pendingQuoteShare.quoteName}
+                              key={shareKey}
+                              fileName={q.quoteName}
                               mimeType="application/octet-stream"
                               sizeBytes={0}
-                              subtitle={
-                                pendingQuoteShare.grantReadAccess
-                                  ? 'Live · Read-Only'
-                                  : 'Live Quote Card'
-                              }
+                              subtitle={q.grantReadAccess ? 'Live · Read-Only' : 'Live Quote Card'}
                               badgeOverride="QUOTE"
                               badgeClassOverride="bg-primary text-primary-foreground"
                               stageClassOverride="bg-primary/10 dark:bg-primary/15 border-primary/25"
@@ -1322,14 +1332,15 @@ export default function TeamChatPage() {
                               variant="composer"
                               onPreview={() => {
                                 window.open(
-                                  `/quote/preview/${encodeURIComponent(pendingQuoteShare.quoteId)}`,
+                                  `/quote/preview/${encodeURIComponent(q.quoteId)}`,
                                   '_blank',
                                   'noopener,noreferrer'
                                 );
                               }}
-                              onRemove={() => setPendingQuoteShare(null)}
+                              onRemove={removeThisQuote}
                             />
-                          ))}
+                          );
+                        })}
 
                         {pendingAttachments.map((att) => {
                           const previewIdx = pendingPreviewables.findIndex((p) => p.id === att.id);
@@ -1362,6 +1373,15 @@ export default function TeamChatPage() {
                       </div>
                     );
                   })()}
+
+                  {/* Detected Links Strip (identified as interactive links with hover preview right in the composer) */}
+                  {detectedComposerLinks.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5 px-4 pt-2.5 pb-1.5 border-b border-border/40 bg-muted/15">
+                      {detectedComposerLinks.map((url) => (
+                        <ComposerLinkChip key={url} url={url} />
+                      ))}
+                    </div>
+                  )}
 
                   {/* Message Textarea */}
                   <div className="px-4 pt-3 pb-1.5">
@@ -1578,7 +1598,22 @@ export default function TeamChatPage() {
             open={shareQuoteOpen}
             onOpenChange={setShareQuoteOpen}
             roomType={activeRoomSummary.type}
-            onSelectQuote={(payload) => setPendingQuoteShare(payload)}
+            onSelectQuote={(payload) => {
+              setPendingQuoteShares((prev) => {
+                const exists = prev.some(
+                  (q) => q.quoteId === payload.quoteId && q.mode === payload.mode
+                );
+                if (exists) {
+                  toast.info('That quote is already attached in this mode.');
+                  return prev;
+                }
+                if (prev.length >= 5) {
+                  toast.warning('You can attach up to 5 quotes per message.');
+                  return prev;
+                }
+                return [...prev, payload];
+              });
+            }}
           />
         </>
       )}

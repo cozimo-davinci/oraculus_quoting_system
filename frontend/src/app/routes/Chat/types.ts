@@ -78,6 +78,7 @@ export interface ChatMessageItem {
   extractedLinks: string[];
   attachments: ChatAttachmentDTO[];
   quoteCard: ChatQuoteCardDTO | null;
+  quoteCards?: ChatQuoteCardDTO[];
   replyTo: {
     id: string;
     senderFirstName: string;

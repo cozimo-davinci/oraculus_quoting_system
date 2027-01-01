@@ -1,9 +1,10 @@
-import React, { useEffect, useId, useRef } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { LetterLimit } from '@/components/ui/viora/letter-limit';
-import { Loader2 } from 'lucide-react';
+import { Loader2, MapPin } from 'lucide-react';
 import { useDebounce } from 'use-debounce';
 import { useAddressSuggestions } from '@/app/hooks/useAddressSuggestions';
 
@@ -28,7 +29,7 @@ interface CustomerInfoFieldsProps {
   disabled?: boolean;
 }
 
-export function formatPhoneInput(value: string): string {
+function formatPhoneInput(value: string): string {
   const rawNums = value.replace(/[^\d]/g, '');
   if (rawNums.length <= 3) return rawNums.length > 0 ? `(${rawNums}` : '';
   if (rawNums.length <= 6) return `(${rawNums.slice(0, 3)})-${rawNums.slice(3)}`;
@@ -44,6 +45,18 @@ export function CustomerInfoFields({
   disabled = false,
 }: CustomerInfoFieldsProps) {
   const blurTimerRef = useRef<number | null>(null);
+  const addressInputRef = useRef<HTMLInputElement | null>(null);
+  const isAddressFocusedRef = useRef(false);
+  const [isAddressActivelyEditing, setIsAddressActivelyEditing] = useState(false);
+  const [highlightedIndex, setHighlightedIndex] = useState(-1);
+  const [dropdownPos, setDropdownPos] = useState<{
+    top: number;
+    left: number;
+    width: number;
+    maxHeight: number;
+    openUpward: boolean;
+  } | null>(null);
+
   useEffect(() => {
     return () => {
       if (blurTimerRef.current !== null) window.clearTimeout(blurTimerRef.current);
@@ -59,7 +72,10 @@ export function CustomerInfoFields({
   const postalCodeId = useId();
   const notesId = useId();
 
-  const [debouncedAddress] = useDebounce(disabled ? '' : values.address, 400);
+  const [debouncedAddress] = useDebounce(
+    disabled || !isAddressActivelyEditing ? '' : values.address,
+    350
+  );
 
   const {
     suggestions,
@@ -68,9 +84,53 @@ export function CustomerInfoFields({
     isFetchingSuggestions,
     handleSuggestionClick,
     isSelectingRef,
-  } = useAddressSuggestions(debouncedAddress, (details) => {
-    if (!disabled) onChange(details);
-  });
+  } = useAddressSuggestions(
+    debouncedAddress,
+    (details) => {
+      if (!disabled) onChange(details);
+    },
+    {
+      enabled: !disabled && isAddressActivelyEditing,
+      shouldOpenOnFetch: () => isAddressFocusedRef.current,
+      onSelectComplete: () => {
+        setIsAddressActivelyEditing(false);
+        setHighlightedIndex(-1);
+      },
+    }
+  );
+
+  const isDropdownVisible = !disabled && showSuggestions && suggestions.length > 0;
+
+  const updateDropdownPos = useCallback(() => {
+    const inputEl = addressInputRef.current;
+    if (!inputEl) return;
+    const rect = inputEl.getBoundingClientRect();
+    const gap = 6;
+    const margin = 12;
+    const spaceBelow = window.innerHeight - rect.bottom - margin;
+    const spaceAbove = rect.top - margin;
+    const openUpward = spaceBelow < 160 && spaceAbove > spaceBelow;
+    const available = Math.max(120, Math.min(240, (openUpward ? spaceAbove : spaceBelow) - gap));
+    setDropdownPos({
+      top: openUpward ? rect.top - gap : rect.bottom + gap,
+      left: rect.left,
+      width: rect.width,
+      maxHeight: available,
+      openUpward,
+    });
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!isDropdownVisible) return;
+    updateDropdownPos();
+    const handleReposition = () => updateDropdownPos();
+    window.addEventListener('resize', handleReposition);
+    window.addEventListener('scroll', handleReposition, true);
+    return () => {
+      window.removeEventListener('resize', handleReposition);
+      window.removeEventListener('scroll', handleReposition, true);
+    };
+  }, [isDropdownVisible, updateDropdownPos, suggestions.length]);
 
   const handleField = (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => {
     if (disabled) return;
@@ -179,48 +239,120 @@ export function CustomerInfoFields({
       <div className={compact ? 'grid grid-cols-1 md:grid-cols-4 gap-3' : 'space-y-4'}>
         <div className={compact ? 'space-y-1.5 relative md:col-span-2' : 'space-y-1.5 relative'}>
           <Label htmlFor={addressId} className={labelCls}>Installation Address</Label>
-          <Input
-            id={addressId}
-            name="address"
-            value={values.address}
-            onChange={(e) => {
-              isSelectingRef.current = false;
-              handleField(e);
-            }}
-            onFocus={() => {
-              if (!disabled && suggestions.length > 0) setShowSuggestions(true);
-            }}
-            onBlur={() => {
-              if (blurTimerRef.current !== null) window.clearTimeout(blurTimerRef.current);
-              blurTimerRef.current = window.setTimeout(() => setShowSuggestions(false), 200);
-            }}
-            placeholder="Start typing address..."
-            className={inputCls}
-            autoComplete="off"
-          />
-          {isFetchingSuggestions && !disabled && (
-            <div className="absolute right-3 top-8">
-              <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
-            </div>
-          )}
-          {!disabled && showSuggestions && suggestions.length > 0 && (
-            <ul className="absolute z-50 w-full bg-popover border border-border rounded-lg shadow-lg mt-1 max-h-56 overflow-y-auto">
-              {suggestions.map((suggestion, index) => (
-                <li
-                  key={suggestion.placePrediction?.placeId || index}
-                  className="px-3.5 py-2.5 cursor-pointer hover:bg-accent text-sm text-popover-foreground border-b border-border/50 last:border-b-0"
-                  onClick={() =>
-                    handleSuggestionClick(
-                      suggestion.placePrediction?.placeId || '',
-                      suggestion.placePrediction?.text?.text || ''
-                    )
-                  }
-                >
-                  {suggestion.placePrediction?.text?.text}
-                </li>
-              ))}
-            </ul>
-          )}
+          <div className="relative">
+            <Input
+              ref={addressInputRef}
+              id={addressId}
+              name="address"
+              value={values.address}
+              onChange={(e) => {
+                isSelectingRef.current = false;
+                setIsAddressActivelyEditing(true);
+                setHighlightedIndex(-1);
+                handleField(e);
+              }}
+              onFocus={() => {
+                isAddressFocusedRef.current = true;
+                if (blurTimerRef.current !== null) {
+                  window.clearTimeout(blurTimerRef.current);
+                  blurTimerRef.current = null;
+                }
+                if (!disabled && isAddressActivelyEditing && suggestions.length > 0) {
+                  setShowSuggestions(true);
+                }
+              }}
+              onBlur={() => {
+                isAddressFocusedRef.current = false;
+                if (blurTimerRef.current !== null) window.clearTimeout(blurTimerRef.current);
+                blurTimerRef.current = window.setTimeout(() => {
+                  setShowSuggestions(false);
+                  setHighlightedIndex(-1);
+                }, 150);
+              }}
+              onKeyDown={(e) => {
+                if (!isDropdownVisible) return;
+                if (e.key === 'ArrowDown') {
+                  e.preventDefault();
+                  setHighlightedIndex((prev) => (prev + 1) % suggestions.length);
+                } else if (e.key === 'ArrowUp') {
+                  e.preventDefault();
+                  setHighlightedIndex((prev) => (prev <= 0 ? suggestions.length - 1 : prev - 1));
+                } else if (e.key === 'Enter' && highlightedIndex >= 0 && highlightedIndex < suggestions.length) {
+                  e.preventDefault();
+                  const chosen = suggestions[highlightedIndex];
+                  void handleSuggestionClick(
+                    chosen.placePrediction?.placeId || '',
+                    chosen.placePrediction?.text?.text || ''
+                  );
+                } else if (e.key === 'Escape') {
+                  e.preventDefault();
+                  e.stopPropagation();
+                  setShowSuggestions(false);
+                  setHighlightedIndex(-1);
+                }
+              }}
+              placeholder="Start typing address..."
+              className={`${inputCls} ${isFetchingSuggestions && !disabled ? 'pr-8' : ''}`}
+              autoComplete="off"
+              role="combobox"
+              aria-expanded={isDropdownVisible}
+              aria-autocomplete="list"
+            />
+            {isFetchingSuggestions && !disabled && (
+              <div className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2">
+                <Loader2 className="h-4 w-4 animate-spin text-muted-foreground" />
+              </div>
+            )}
+          </div>
+          {isDropdownVisible &&
+            dropdownPos &&
+            typeof document !== 'undefined' &&
+            createPortal(
+              <ul
+                role="listbox"
+                style={{
+                  position: 'fixed',
+                  top: dropdownPos.top,
+                  left: dropdownPos.left,
+                  width: dropdownPos.width,
+                  maxHeight: dropdownPos.maxHeight,
+                  transform: dropdownPos.openUpward ? 'translateY(-100%)' : undefined,
+                }}
+                className="z-[90] overflow-y-auto rounded-xl border border-border bg-popover p-1 text-popover-foreground shadow-xl custom-scrollbar"
+              >
+                {suggestions.map((suggestion, index) => {
+                  const fullText = suggestion.placePrediction?.text?.text || '';
+                  const commaIdx = fullText.indexOf(',');
+                  const primaryText = commaIdx > 0 ? fullText.slice(0, commaIdx) : fullText;
+                  const secondaryText = commaIdx > 0 ? fullText.slice(commaIdx + 1).trim() : '';
+                  const isActive = index === highlightedIndex;
+                  return (
+                    <li
+                      key={suggestion.placePrediction?.placeId || index}
+                      role="option"
+                      aria-selected={isActive}
+                      onMouseEnter={() => setHighlightedIndex(index)}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        void handleSuggestionClick(suggestion.placePrediction?.placeId || '', fullText);
+                      }}
+                      className={`flex items-start gap-2.5 rounded-lg px-3 py-2 cursor-pointer text-sm transition-colors ${
+                        isActive ? 'bg-accent text-accent-foreground' : 'hover:bg-accent/70 text-popover-foreground'
+                      }`}
+                    >
+                      <MapPin className="w-3.5 h-3.5 mt-0.5 shrink-0 text-muted-foreground" />
+                      <span className="min-w-0 leading-snug">
+                        <span className="font-medium block truncate">{primaryText}</span>
+                        {secondaryText && (
+                          <span className="text-xs text-muted-foreground block truncate">{secondaryText}</span>
+                        )}
+                      </span>
+                    </li>
+                  );
+                })}
+              </ul>,
+              document.body
+            )}
         </div>
 
         {compact ? (

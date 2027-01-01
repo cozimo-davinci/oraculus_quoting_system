@@ -339,6 +339,7 @@ export default function Calculator() {
         setIsSeriesModalOpen(false);
         setIsRemovalOpen(false);
         setIsAiDrawerOpen(false);
+        setIsCustomerOpen(false);
         setIsReassignOpen(false);
         setIsManageSharesOpen(false);
         setOwnershipLoaded(false);

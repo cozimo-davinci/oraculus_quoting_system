@@ -1,4 +1,4 @@
-import { useMemo, type FocusEvent, type ReactNode } from 'react';
+import { useEffect, useMemo, type FocusEvent, type ReactNode } from 'react';
 import { DropdownMenu } from 'radix-ui';
 import { AnimatePresence, motion } from 'motion/react';
 import { calculateDoorPrice } from '@sliding-doors/shared';
@@ -91,6 +91,17 @@ export function CalculatorHeader({
   const { catalog } = useActiveCatalog();
   const vv = useVisualViewport();
   useBodyScrollLock(isCustomerOpen);
+
+  useEffect(() => {
+    if (!isCustomerOpen) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !e.defaultPrevented) {
+        onToggleCustomer();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [isCustomerOpen, onToggleCustomer]);
   const allTabs = useMemo(
     () => config.getAllOptionTabs(),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -150,14 +161,14 @@ export function CalculatorHeader({
   return (
     <>
       <AnimatePresence>
-        {isCustomerOpen && (
+        {isCustomerOpen && vv.isMobileViewport && (
           <motion.div
             initial={{ opacity: 0 }}
             animate={{ opacity: 1 }}
             exit={{ opacity: 0 }}
             transition={{ duration: 0.18 }}
             onClick={onToggleCustomer}
-            className={`fixed inset-0 ${vv.isMobileViewport ? 'z-50 bg-black/55 backdrop-blur-[2px]' : 'z-[25] bg-black/45 backdrop-blur-[1px]'} touch-none`}
+            className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px] touch-none"
             aria-hidden="true"
           />
         )}
@@ -201,7 +212,7 @@ export function CalculatorHeader({
         )}
       </AnimatePresence>
 
-      <div className="sticky top-14 group-has-[[data-collapsible=icon]]/sidebar-wrapper:top-12 transition-[top] ease-linear z-30 -mx-3 sm:-mx-4 md:-mx-6 px-3 sm:px-4 md:px-6 pt-2 pb-3 bg-background/95 backdrop-blur-md border-b border-border shadow-xs">
+      <div className="sticky top-14 group-has-[[data-collapsible=icon]]/sidebar-wrapper:top-12 transition-[top] ease-linear z-30 -mt-3 sm:-mt-4 md:-mt-6 -mx-3 sm:-mx-4 md:-mx-6 px-3 sm:px-4 md:px-6 py-2.5 sm:py-3 bg-background/95 backdrop-blur-md border-b border-border shadow-xs">
       <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center justify-between gap-2.5 sm:gap-3">
         {/* Left: Quote Name + Active Line Item + Dirty Indicator */}
         <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
@@ -428,24 +439,47 @@ export function CalculatorHeader({
         </div>
       </div>
 
-      {/* Expandable Inline Customer Info Panel (Desktop >= 768px) */}
-      <AnimatePresence initial={false}>
+      {/* Scoped Desktop Backdrop + Floating Customer Info Sheet (>= 768px) */}
+      <AnimatePresence>
         {isCustomerOpen && !vv.isMobileViewport && (
           <motion.div
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: 'auto' }}
-            exit={{ opacity: 0, height: 0 }}
-            transition={{ duration: 0.2 }}
-            className="overflow-hidden"
+            key="desktop-customer-backdrop"
+            initial={{ opacity: 0 }}
+            animate={{ opacity: 1 }}
+            exit={{ opacity: 0 }}
+            transition={{ duration: 0.16 }}
+            onClick={onToggleCustomer}
+            className="absolute inset-x-0 top-full h-dvh bg-black/35 backdrop-blur-[1.5px] z-20"
+            aria-hidden="true"
+          />
+        )}
+      </AnimatePresence>
+
+      <AnimatePresence>
+        {isCustomerOpen && !vv.isMobileViewport && (
+          <motion.div
+            key="desktop-customer-sheet"
+            initial={{ opacity: 0, y: -8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -8 }}
+            transition={{ duration: 0.18, ease: 'easeOut' }}
+            className="absolute inset-x-0 top-full z-30 px-3 sm:px-4 md:px-6 pt-3 pb-4 pointer-events-none"
           >
-            <div className="mt-3 rounded-2xl bg-card border border-border shadow-lg flex flex-col overflow-hidden">
-              <div className="flex items-center justify-between gap-3 px-4 py-3 border-b border-border bg-muted/40 shrink-0">
-                <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
-                  <User className="w-3.5 h-3.5 text-primary" /> Customer &amp; Quote Details
-                </span>
+            <div className="pointer-events-auto mx-auto w-full max-w-5xl max-h-[calc(100dvh-9rem)] rounded-2xl bg-card border border-border shadow-2xl flex flex-col overflow-hidden">
+              <div className="flex items-center justify-between gap-3 px-5 py-3 border-b border-border bg-muted/40 shrink-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-xs font-bold uppercase tracking-wider text-muted-foreground flex items-center gap-1.5">
+                    <User className="w-3.5 h-3.5 text-primary shrink-0" /> Customer &amp; Quote Details
+                  </span>
+                  {!effectiveCanEdit && (
+                    <span className="inline-flex items-center rounded-full bg-muted px-2 py-0.5 text-[10px] font-semibold text-muted-foreground border border-border">
+                      {!canEdit ? 'Read-only' : 'View-only'}
+                    </span>
+                  )}
+                </div>
                 <WindowCloseButton onClick={onToggleCustomer} aria-label="Close customer info" />
               </div>
-              <div className="p-4 max-h-[calc(100dvh-11.5rem)] overflow-y-auto overscroll-contain custom-scrollbar">
+              <div className="flex-1 min-h-0 px-5 py-4 overflow-y-auto overscroll-contain custom-scrollbar">
                 {customerFieldsNode}
               </div>
             </div>

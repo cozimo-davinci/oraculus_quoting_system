@@ -4,8 +4,9 @@ import { DropdownMenu } from 'radix-ui';
 import { useDebounce } from 'use-debounce';
 import { Empty, EmptyMedia, EmptyTitle, EmptyDescription } from '@/components/ui/empty';
 import { Button } from '@/components/ui/button';
-import { Input } from '@/components/ui/input';
 import { SearchInput } from '@/components/ui/search-input';
+import { DateFilterInput } from '@/components/ui/date-filter-input';
+import { ResponsiveSelect } from '@/components/ui/responsive-select';
 import { HoverCard, HoverCardContent, HoverCardTrigger } from '@/components/ui/hover-card';
 import {
     Dialog,
@@ -464,7 +465,7 @@ export default function Dashboard() {
             </div>
 
             {/* Unified Search + Inline Filters & Sorting Bar (shared identically across List and Grid views) */}
-            <div className="flex flex-wrap items-center justify-between gap-2.5 min-w-0 max-w-full">
+            <div className="flex flex-col md:flex-row md:flex-wrap md:items-center md:justify-between gap-2.5 min-w-0 max-w-full">
                 <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                     <SearchInput
                         value={searchTerm}
@@ -472,49 +473,45 @@ export default function Dashboard() {
                             setSearchTerm(next);
                             setCurrentPage(1);
                         }}
-                        placeholder="Search quote, customer, email, or #ID..."
+                        placeholder="Search quotes, customers, #ID..."
                         collapsedWidth={250}
                         expandedWidth={360}
+                        fullWidthOnMobile
                     />
 
                     {/* Inline Owner Filter */}
-                    <select
-                        aria-label="Filter by assigned user"
+                    <ResponsiveSelect
+                        ariaLabel="Filter by assigned user"
                         value={ownerFilter}
-                        onChange={(e) => {
-                            setOwnerFilter(e.target.value);
+                        onValueChange={(next) => {
+                            setOwnerFilter(next);
                             setCurrentPage(1);
                         }}
-                        className="h-9 rounded-xl border border-border bg-card px-2.5 text-xs font-medium text-foreground focus:outline-none focus:ring-2 focus:ring-primary/20 max-w-[180px]"
-                    >
-                        <option value="">All assignees</option>
-                        {owners.map((o) => (
-                            <option key={o.id} value={o.id}>
-                                {formatUserLabel(o)}
-                            </option>
-                        ))}
-                    </select>
+                        active={Boolean(ownerFilter)}
+                        icon={<User className="h-3.5 w-3.5" />}
+                        placeholder="All assignees"
+                        triggerClassName="flex-1 sm:flex-none min-w-[140px] max-w-[200px]"
+                        options={[
+                            { value: '', label: 'All assignees' },
+                            ...owners.map((o) => ({
+                                value: o.id,
+                                label: formatUserLabel(o),
+                            })),
+                        ]}
+                    />
 
                     {/* Inline Updated Date Filter (America/Toronto day) */}
-                    <div className="inline-flex items-center gap-1.5">
-                        <label
-                            htmlFor="dashboard-updated-date"
-                            className="text-xs text-muted-foreground hidden sm:inline"
-                        >
-                            Updated:
-                        </label>
-                        <Input
-                            id="dashboard-updated-date"
-                            type="date"
-                            aria-label="Filter by updated date"
-                            value={dateFilter}
-                            onChange={(e) => {
-                                setDateFilter(e.target.value);
-                                setCurrentPage(1);
-                            }}
-                            className="h-9 w-[150px] rounded-xl bg-card border-border text-xs"
-                        />
-                    </div>
+                    <DateFilterInput
+                        id="dashboard-updated-date"
+                        value={dateFilter}
+                        onChange={(next) => {
+                            setDateFilter(next);
+                            setCurrentPage(1);
+                        }}
+                        placeholder="Updated date"
+                        ariaLabel="Filter by updated date"
+                        className="flex-1 sm:flex-none min-w-[140px] sm:min-w-[148px]"
+                    />
 
                     {/* Compact Drafts-Only Toggle */}
                     <button
@@ -524,7 +521,7 @@ export default function Dashboard() {
                             setCurrentPage(1);
                         }}
                         aria-pressed={draftsOnly}
-                        className={`inline-flex items-center gap-1.5 h-9 rounded-xl border px-3 text-xs font-semibold transition-colors cursor-pointer ${
+                        className={`inline-flex items-center justify-center gap-1.5 h-9 rounded-xl border px-3 text-xs font-semibold transition-colors cursor-pointer ${
                             draftsOnly
                                 ? 'border-amber-500/50 bg-amber-500/15 text-amber-800 dark:text-amber-300'
                                 : 'border-border bg-card text-muted-foreground hover:text-foreground hover:bg-accent/50'
@@ -546,24 +543,28 @@ export default function Dashboard() {
                 </div>
 
                 {/* Shared Sort Selector (always accessible in Grid view & mobile; synced with List column headers) */}
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 shrink-0">
                     <span className="text-xs text-muted-foreground hidden sm:inline">Sort:</span>
-                    <select
-                        aria-label="Sort quotes"
+                    <ResponsiveSelect
+                        ariaLabel="Sort quotes"
                         value={`${sortBy}:${sortDir}`}
-                        onChange={(e) => {
-                            const [col, dir] = e.target.value.split(':') as [SortBy, SortDir];
+                        onValueChange={(next) => {
+                            const [col, dir] = next.split(':') as [SortBy, SortDir];
                             setSortBy(col);
                             setSortDir(dir);
                             setCurrentPage(1);
                         }}
-                        className="h-9 rounded-xl border border-border bg-card px-2.5 text-xs font-medium text-foreground focus:outline-none focus:ring-2 focus:ring-primary/20"
-                    >
-                        <option value="updated_at:desc">Updated (Newest)</option>
-                        <option value="updated_at:asc">Updated (Oldest)</option>
-                        <option value="total:desc">Total (High → Low)</option>
-                        <option value="total:asc">Total (Low → High)</option>
-                    </select>
+                        active={hasCustomSort}
+                        icon={<ArrowUpDown className="h-3.5 w-3.5" />}
+                        align="end"
+                        triggerClassName="w-full sm:w-auto min-w-[168px]"
+                        options={[
+                            { value: 'updated_at:desc', label: 'Updated (Newest)' },
+                            { value: 'updated_at:asc', label: 'Updated (Oldest)' },
+                            { value: 'total:desc', label: 'Total (High → Low)' },
+                            { value: 'total:asc', label: 'Total (Low → High)' },
+                        ]}
+                    />
                 </div>
             </div>
 

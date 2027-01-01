@@ -9,6 +9,7 @@ import {
 } from '@/components/ui/sheet';
 import { Button } from '@/components/ui/button';
 import { Switch } from '@/components/ui/switch';
+import { ResponsiveSelect } from '@/components/ui/responsive-select';
 import {
     Loader2,
     CheckSquare,
@@ -154,15 +155,16 @@ function QuoteGeneratorSheetInner({
                     </SheetHeader>
 
                     <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
-                        <select
-                            aria-label="PDF Template Mode"
+                        <ResponsiveSelect
+                            ariaLabel="PDF Template Mode"
                             value={pdfMode}
-                            onChange={(e) => setPdfMode(e.target.value as 'pricing' | 'no-pricing')}
-                            className="h-10 w-full sm:flex-1 sm:min-w-[200px] rounded-lg border border-input bg-background px-3 text-base sm:text-sm font-semibold text-foreground"
-                        >
-                            <option value="pricing">Pricing Quote (Prices &amp; Totals)</option>
-                            <option value="no-pricing">No Pricing (Tech Specs Only)</option>
-                        </select>
+                            onValueChange={(next) => setPdfMode(next as 'pricing' | 'no-pricing')}
+                            triggerClassName="h-10 w-full sm:flex-1 sm:min-w-[200px] rounded-xl bg-background text-sm font-semibold"
+                            options={[
+                                { value: 'pricing', label: 'Pricing Quote (Prices & Totals)' },
+                                { value: 'no-pricing', label: 'No Pricing (Tech Specs Only)' },
+                            ]}
+                        />
 
                         <Button
                             onClick={() => void handleGenerate()}

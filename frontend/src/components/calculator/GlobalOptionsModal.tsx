@@ -1,10 +1,11 @@
-import { useState, useEffect } from 'react';
+import { useState } from 'react';
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription, DialogFooter } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { Checkbox } from '@/components/ui/checkbox';
 import { Label } from '@/components/ui/label';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
+import { ResponsiveSelect } from '@/components/ui/responsive-select';
 import { Sliders, CheckCircle2, AlertTriangle } from 'lucide-react';
 import { capriColors, capriGlazingOptions, amalfiGlazingOptions } from '@sliding-doors/shared';
 import { useQuoteStore, type GlobalOptionsPatch, type GlobalOptionsResult } from '@/app/store/quoteStore';
@@ -22,7 +23,7 @@ const ALL_GLAZING_NAMES = Array.from(
 export function GlobalOptionsModal({ open, onOpenChange }: GlobalOptionsModalProps) {
   const { optionTabs, applyGlobalOptions } = useQuoteStore();
 
-  const [selectedTabIds, setSelectedTabIds] = useState<string[]>([]);
+  const [selectedTabIdsOverride, setSelectedTabIdsOverride] = useState<string[] | null>(null);
   const [lastResult, setLastResult] = useState<GlobalOptionsResult | null>(null);
 
   // Explicit field enable toggles so untouched specs are never overwritten
@@ -56,18 +57,25 @@ export function GlobalOptionsModal({ open, onOpenChange }: GlobalOptionsModalPro
   const [installMarginPct, setInstallMarginPct] = useState(30);
   const [longDistanceRate, setLongDistanceRate] = useState(16);
 
-  useEffect(() => {
-    if (open) {
-      setSelectedTabIds(optionTabs.map((t) => t.id));
+  const allTabIds = optionTabs.map((t) => t.id);
+  const selectedTabIds = selectedTabIdsOverride ?? allTabIds;
+
+  const handleOpenChange = (nextOpen: boolean) => {
+    if (!nextOpen) {
+      setSelectedTabIdsOverride(null);
       setLastResult(null);
     }
-  }, [open, optionTabs]);
+    onOpenChange(nextOpen);
+  };
 
   const toggleField = (key: keyof typeof enabled) =>
     setEnabled((prev) => ({ ...prev, [key]: !prev[key] }));
 
   const toggleTab = (id: string) =>
-    setSelectedTabIds((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]));
+    setSelectedTabIdsOverride((prev) => {
+      const base = prev ?? allTabIds;
+      return base.includes(id) ? base.filter((x) => x !== id) : [...base, id];
+    });
 
   const anyFieldEnabled = Object.values(enabled).some(Boolean);
 
@@ -100,14 +108,14 @@ export function GlobalOptionsModal({ open, onOpenChange }: GlobalOptionsModalPro
 
     if (res.skipped.length === 0) {
       toast.success(`Global options applied to ${res.appliedCount} line item${res.appliedCount === 1 ? '' : 's'}`);
-      onOpenChange(false);
+      handleOpenChange(false);
     } else {
       toast.warning(`Applied to ${res.appliedCount} item(s) with ${res.skipped.length} incompatible option(s) skipped`);
     }
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="bg-card border-border text-foreground w-[calc(100%-1.5rem)] max-w-[calc(100%-1.5rem)] sm:max-w-2xl max-h-[86dvh] rounded-2xl flex flex-col p-0 overflow-hidden">
         <DialogHeader className="p-4 sm:p-5 pr-14 sm:pr-16 border-b border-border bg-muted/40 shrink-0 text-left">
           <DialogTitle className="flex items-center gap-2 text-lg font-bold">
@@ -128,7 +136,7 @@ export function GlobalOptionsModal({ open, onOpenChange }: GlobalOptionsModalPro
               <button
                 type="button"
                 onClick={() =>
-                  setSelectedTabIds(selectedTabIds.length === optionTabs.length ? [] : optionTabs.map((t) => t.id))
+                  setSelectedTabIdsOverride(selectedTabIds.length === optionTabs.length ? [] : allTabIds)
                 }
                 className="text-xs font-semibold text-primary hover:underline cursor-pointer"
               >
@@ -170,24 +178,28 @@ export function GlobalOptionsModal({ open, onOpenChange }: GlobalOptionsModalPro
               </div>
               {enabled.projectType && (
                 <div className="grid grid-cols-2 gap-2 pl-6">
-                  <select
+                  <ResponsiveSelect
+                    ariaLabel="Project Type"
                     value={projectType}
-                    onChange={(e) => setProjectType(e.target.value as 'renovation' | 'new')}
-                    className="h-9 rounded-lg border border-input bg-card px-3 text-sm text-foreground"
-                  >
-                    <option value="renovation">Renovation</option>
-                    <option value="new">New Construction</option>
-                  </select>
+                    onValueChange={(val) => setProjectType(val as 'renovation' | 'new')}
+                    triggerClassName="w-full text-sm"
+                    options={[
+                      { value: 'renovation', label: 'Renovation' },
+                      { value: 'new', label: 'New Construction' },
+                    ]}
+                  />
                   {projectType === 'renovation' && (
-                    <select
+                    <ResponsiveSelect
+                      ariaLabel="Installation Type"
                       value={installationType}
-                      onChange={(e) => setInstallationType(e.target.value as 'retrofit' | 'brick' | 'stud')}
-                      className="h-9 rounded-lg border border-input bg-card px-3 text-sm text-foreground"
-                    >
-                      <option value="retrofit">Retrofit</option>
-                      <option value="brick">Brick-to-Brick</option>
-                      <option value="stud">Stud-to-Stud</option>
-                    </select>
+                      onValueChange={(val) => setInstallationType(val as 'retrofit' | 'brick' | 'stud')}
+                      triggerClassName="w-full text-sm"
+                      options={[
+                        { value: 'retrofit', label: 'Retrofit' },
+                        { value: 'brick', label: 'Brick-to-Brick' },
+                        { value: 'stud', label: 'Stud-to-Stud' },
+                      ]}
+                    />
                   )}
                 </div>
               )}
@@ -201,15 +213,13 @@ export function GlobalOptionsModal({ open, onOpenChange }: GlobalOptionsModalPro
                   <Label htmlFor="g-ext" className="font-semibold cursor-pointer">Exterior Color</Label>
                 </div>
                 {enabled.exteriorColor && (
-                  <select
+                  <ResponsiveSelect
+                    ariaLabel="Exterior Color"
                     value={exteriorColor}
-                    onChange={(e) => setExteriorColor(e.target.value)}
-                    className="w-full h-9 rounded-lg border border-input bg-card px-3 text-sm text-foreground"
-                  >
-                    {capriColors.map((c) => (
-                      <option key={c.name} value={c.name}>{c.name}</option>
-                    ))}
-                  </select>
+                    onValueChange={setExteriorColor}
+                    triggerClassName="w-full text-sm"
+                    options={capriColors.map((c) => ({ value: c.name, label: c.name }))}
+                  />
                 )}
               </div>
 
@@ -219,15 +229,13 @@ export function GlobalOptionsModal({ open, onOpenChange }: GlobalOptionsModalPro
                   <Label htmlFor="g-int" className="font-semibold cursor-pointer">Interior Color</Label>
                 </div>
                 {enabled.interiorColor && (
-                  <select
+                  <ResponsiveSelect
+                    ariaLabel="Interior Color"
                     value={interiorColor}
-                    onChange={(e) => setInteriorColor(e.target.value)}
-                    className="w-full h-9 rounded-lg border border-input bg-card px-3 text-sm text-foreground"
-                  >
-                    {capriColors.map((c) => (
-                      <option key={c.name} value={c.name}>{c.name}</option>
-                    ))}
-                  </select>
+                    onValueChange={setInteriorColor}
+                    triggerClassName="w-full text-sm"
+                    options={capriColors.map((c) => ({ value: c.name, label: c.name }))}
+                  />
                 )}
               </div>
             </div>
@@ -239,16 +247,16 @@ export function GlobalOptionsModal({ open, onOpenChange }: GlobalOptionsModalPro
                 <Label htmlFor="g-glaze" className="font-semibold cursor-pointer">Glazing Package</Label>
               </div>
               {enabled.selectedGlazing && (
-                <select
+                <ResponsiveSelect
+                  ariaLabel="Glazing Package"
                   value={selectedGlazing}
-                  onChange={(e) => setSelectedGlazing(e.target.value)}
-                  className="w-full h-9 rounded-lg border border-input bg-card px-3 text-sm text-foreground"
-                >
-                  <option value="">Standard Double Glazed (Clear / 272)</option>
-                  {ALL_GLAZING_NAMES.map((name) => (
-                    <option key={name} value={name}>{name}</option>
-                  ))}
-                </select>
+                  onValueChange={setSelectedGlazing}
+                  triggerClassName="w-full text-sm"
+                  options={[
+                    { value: '', label: 'Standard Double Glazed (Clear / 272)' },
+                    ...ALL_GLAZING_NAMES.map((name) => ({ value: name, label: name })),
+                  ]}
+                />
               )}
             </div>
 
@@ -279,17 +287,19 @@ export function GlobalOptionsModal({ open, onOpenChange }: GlobalOptionsModalPro
                   <Label htmlFor="g-grill" className="font-semibold cursor-pointer">Grills</Label>
                 </div>
                 {enabled.grillStyle && (
-                  <select
+                  <ResponsiveSelect
+                    ariaLabel="Grills"
                     value={grillStyle}
-                    onChange={(e) => setGrillStyle(e.target.value as typeof grillStyle)}
-                    className="w-full h-9 rounded-lg border border-input bg-card px-3 text-sm text-foreground"
-                  >
-                    <option value="none">No Grills</option>
-                    <option value="muntin">Muntin</option>
-                    <option value="georgian">Georgian</option>
-                    <option value="slimline">Slimline</option>
-                    <option value="sdl">Simulated Divided Lites</option>
-                  </select>
+                    onValueChange={(val) => setGrillStyle(val as typeof grillStyle)}
+                    triggerClassName="w-full text-sm"
+                    options={[
+                      { value: 'none', label: 'No Grills' },
+                      { value: 'muntin', label: 'Muntin' },
+                      { value: 'georgian', label: 'Georgian' },
+                      { value: 'slimline', label: 'Slimline' },
+                      { value: 'sdl', label: 'Simulated Divided Lites' },
+                    ]}
+                  />
                 )}
               </div>
 
@@ -299,15 +309,17 @@ export function GlobalOptionsModal({ open, onOpenChange }: GlobalOptionsModalPro
                   <Label htmlFor="g-blinds" className="font-semibold cursor-pointer">Mini Blinds</Label>
                 </div>
                 {enabled.miniBlinds && (
-                  <select
+                  <ResponsiveSelect
+                    ariaLabel="Mini Blinds"
                     value={miniBlinds}
-                    onChange={(e) => setMiniBlinds(e.target.value as typeof miniBlinds)}
-                    className="w-full h-9 rounded-lg border border-input bg-card px-3 text-sm text-foreground"
-                  >
-                    <option value="none">None</option>
-                    <option value="white">White</option>
-                    <option value="color">Color</option>
-                  </select>
+                    onValueChange={(val) => setMiniBlinds(val as typeof miniBlinds)}
+                    triggerClassName="w-full text-sm"
+                    options={[
+                      { value: 'none', label: 'None' },
+                      { value: 'white', label: 'White' },
+                      { value: 'color', label: 'Color' },
+                    ]}
+                  />
                 )}
               </div>
             </div>

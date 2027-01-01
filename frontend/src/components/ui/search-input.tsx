@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import { Search, X } from 'lucide-react';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { cn } from '@/lib/utils';
 
 export interface SearchInputProps {
@@ -10,6 +11,7 @@ export interface SearchInputProps {
   ariaLabel?: string;
   collapsedWidth?: number;
   expandedWidth?: number;
+  fullWidthOnMobile?: boolean;
   resultBadge?: string | number | null;
   className?: string;
 }
@@ -26,21 +28,29 @@ export function SearchInput({
   ariaLabel,
   collapsedWidth = 240,
   expandedWidth = 360,
+  fullWidthOnMobile = false,
   resultBadge,
   className,
 }: SearchInputProps) {
   const [isFocused, setIsFocused] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const prefersReducedMotion = useReducedMotion();
+  const isMobile = useIsMobile();
 
   const hasValue = value.length > 0;
   const isExpanded = isFocused || hasValue;
+  const targetWidth =
+    fullWidthOnMobile && isMobile
+      ? '100%'
+      : isExpanded
+        ? `min(${expandedWidth}px, 100%)`
+        : `min(${collapsedWidth}px, 100%)`;
 
   return (
     <motion.div
       initial={false}
       animate={{
-        width: isExpanded ? `min(${expandedWidth}px, 100%)` : `min(${collapsedWidth}px, 100%)`,
+        width: targetWidth,
       }}
       transition={
         prefersReducedMotion

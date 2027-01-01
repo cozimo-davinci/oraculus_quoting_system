@@ -1,7 +1,8 @@
-import { useEffect, useState, useCallback, useRef } from 'react';
+import { useEffect, useState, useCallback } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import { Plus, Bot } from 'lucide-react';
 import { WindowCloseButton, windowActionButtonClass } from '@/components/ui/window-action-button';
+import { ResponsiveSelect } from '@/components/ui/responsive-select';
 import API from '@/services/api';
 import { AiChatPanel, type ConversationMeta } from '@/components/ai/AiChatPanel';
 import { useVisualViewport } from '@/app/hooks/useVisualViewport';
@@ -28,38 +29,70 @@ export function EmbeddedAiDrawer({
   onSaveDraft,
   onAiActivity,
 }: EmbeddedAiDrawerProps) {
-  const [conversations, setConversations] = useState<ConversationMeta[]>([]);
-  const [activeConvId, setActiveConvId] = useState<string | null>(null);
-  const activeConvIdRef = useRef<string | null>(null);
-  activeConvIdRef.current = activeConvId;
+  const [scopedState, setScopedState] = useState<{
+    quoteId: string | null;
+    conversations: ConversationMeta[];
+    activeConvId: string | null;
+  }>({ quoteId, conversations: [], activeConvId: null });
+
+  const conversations = scopedState.quoteId === quoteId ? scopedState.conversations : [];
+  const activeConvId = scopedState.quoteId === quoteId ? scopedState.activeConvId : null;
+
+  const setActiveConvId = useCallback(
+    (nextId: string | null) => {
+      setScopedState((prev) => ({
+        quoteId,
+        conversations: prev.quoteId === quoteId ? prev.conversations : [],
+        activeConvId: nextId,
+      }));
+    },
+    [quoteId]
+  );
+
   const vv = useVisualViewport();
   useBodyScrollLock(open);
 
-  const loadScopedConversations = useCallback(async () => {
+  const refreshScopedConversations = useCallback(async () => {
     if (!quoteId) return;
     try {
       const { data } = await API.get('/ai/conversations', { params: { quoteId } });
       const list = Array.isArray(data?.conversations) ? (data.conversations as ConversationMeta[]) : [];
-      setConversations(list);
-      if (list.length > 0 && !activeConvIdRef.current) {
-        setActiveConvId(list[0].id);
-      }
+      setScopedState((prev) => ({
+        quoteId,
+        conversations: list,
+        activeConvId:
+          prev.quoteId === quoteId && prev.activeConvId
+            ? prev.activeConvId
+            : list[0]?.id ?? null,
+      }));
     } catch {
       // ignore initial drawer fetch failure
     }
   }, [quoteId]);
 
   useEffect(() => {
-    if (open && quoteId) {
-      void loadScopedConversations();
-    }
-  }, [open, quoteId, loadScopedConversations]);
-
-  // Reset scoped conversation when switching quotes
-  useEffect(() => {
-    setActiveConvId(null);
-    setConversations([]);
-  }, [quoteId]);
+    if (!open || !quoteId) return;
+    let cancelled = false;
+    void API.get('/ai/conversations', { params: { quoteId } })
+      .then(({ data }) => {
+        if (cancelled) return;
+        const list = Array.isArray(data?.conversations) ? (data.conversations as ConversationMeta[]) : [];
+        setScopedState((prev) => ({
+          quoteId,
+          conversations: list,
+          activeConvId:
+            prev.quoteId === quoteId && prev.activeConvId
+              ? prev.activeConvId
+              : list[0]?.id ?? null,
+        }));
+      })
+      .catch(() => {
+        // ignore initial drawer fetch failure
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open, quoteId]);
 
   return (
     <AnimatePresence>
@@ -108,18 +141,17 @@ export function EmbeddedAiDrawer({
               </div>
               <div className="flex items-center gap-2 shrink-0">
                 {conversations.length > 1 && (
-                  <select
-                    aria-label="Select quote chat"
+                  <ResponsiveSelect
+                    ariaLabel="Select quote chat"
                     value={activeConvId || ''}
-                    onChange={(e) => setActiveConvId(e.target.value || null)}
-                    className="h-9 max-w-[130px] rounded-full border border-input bg-background px-3 text-xs text-foreground"
-                  >
-                    {conversations.map((c) => (
-                      <option key={c.id} value={c.id}>
-                        {c.title}
-                      </option>
-                    ))}
-                  </select>
+                    onValueChange={(next) => setActiveConvId(next || null)}
+                    align="end"
+                    triggerClassName="h-9 max-w-[140px] rounded-full bg-background px-3 text-xs"
+                    options={conversations.map((c) => ({
+                      value: c.id,
+                      label: c.title,
+                    }))}
+                  />
                 )}
                 <button
                   type="button"
@@ -144,12 +176,15 @@ export function EmbeddedAiDrawer({
                 isSavingCalculator={isSaving}
                 onSaveCalculatorFirst={onSaveDraft}
                 onConversationCreated={(conv) => {
-                  setActiveConvId(conv.id);
-                  setConversations((prev) => [conv, ...prev]);
+                  setScopedState((prev) => ({
+                    quoteId,
+                    conversations: [conv, ...(prev.quoteId === quoteId ? prev.conversations : [])],
+                    activeConvId: conv.id,
+                  }));
                   onAiActivity?.();
                 }}
                 onConversationUpdated={() => {
-                  void loadScopedConversations();
+                  void refreshScopedConversations();
                   onAiActivity?.();
                 }}
               />

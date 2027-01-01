@@ -5,21 +5,23 @@ import { useDebounce } from 'use-debounce';
 import {
   ArrowDown,
   ArrowLeft,
+  ArrowUp,
   Bell,
   BellOff,
   FileStack,
   Globe,
+  Layers,
   Loader2,
   MessageSquare,
   MessageSquarePlus,
   Mic,
   Paperclip,
+  Pencil,
   RefreshCw,
+  Reply,
   Search,
-  Send,
   Share2,
   Square,
-  Trash2,
   Upload,
   Users,
   X,
@@ -55,6 +57,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { SupportFileCard } from '@/components/support/SupportFileCard';
+import { LetterLimit } from '@/components/ui/viora/letter-limit';
 import {
   SupportAttachmentPreviewModal,
   type SupportPreviewableAttachment,
@@ -524,12 +527,12 @@ export default function TeamChatPage() {
     textareaRef.current?.focus();
   };
 
-  // Auto-grow composer textarea
+  // Auto-grow composer textarea (matches Support Chat 150px ceiling)
   const adjustTextareaHeight = useCallback(() => {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = 'auto';
-    el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, 150)}px`;
   }, []);
 
   // Send / Edit / Delete / Mute mutations
@@ -1191,14 +1194,14 @@ export default function TeamChatPage() {
                 )}
               </div>
 
-              {/* Composer Area */}
-              <div className="relative border-t border-border bg-card p-2.5 sm:p-3 space-y-2">
+              {/* Dalibor / Support-style Rounded Composer */}
+              <div className="relative border-t border-border bg-background/80 p-3 sm:p-4">
                 {/* @mention Autocomplete Popover */}
                 {mentionCandidates.length > 0 && (
                   <div
                     role="listbox"
                     aria-label="Mention a teammate"
-                    className="absolute bottom-full left-3 right-3 mb-1.5 max-w-xs rounded-xl border border-border bg-popover p-1 shadow-xl z-50"
+                    className="absolute bottom-full left-3 right-3 sm:left-4 sm:right-4 mb-1.5 max-w-xs rounded-xl border border-border bg-popover p-1 shadow-xl z-50"
                   >
                     <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
                       Tag teammate
@@ -1224,237 +1227,310 @@ export default function TeamChatPage() {
                   </div>
                 )}
 
-                {/* Reply / Edit indicator */}
-                {(replyTo || editingMsg) && (
-                  <div className="flex items-center justify-between gap-2 rounded-xl border border-border bg-muted/40 px-3 py-1.5 text-xs">
-                    <div className="min-w-0 truncate">
-                      <span className="font-semibold text-primary">
-                        {editingMsg ? 'Editing message: ' : `Replying to ${replyTo?.senderFirstName}: `}
-                      </span>
-                      <span className="text-muted-foreground">
-                        {(editingMsg?.body || replyTo?.body || '[Attachment]').slice(0, 100)}
-                      </span>
+                <div className="rounded-3xl bg-card border border-border shadow-md transition-shadow focus-within:ring-2 focus-within:ring-primary/25 overflow-hidden">
+                  {/* Reply / Edit Banner */}
+                  {(replyTo || editingMsg) && (
+                    <div className="flex items-center justify-between gap-2 px-4 py-2 bg-muted/60 border-b border-border text-xs text-muted-foreground">
+                      <div className="flex items-center gap-2 min-w-0">
+                        {editingMsg ? (
+                          <Pencil className="h-3.5 w-3.5 text-primary shrink-0" />
+                        ) : (
+                          <Reply className="h-3.5 w-3.5 text-primary shrink-0" />
+                        )}
+                        <span className="truncate">
+                          {editingMsg ? (
+                            <>
+                              Editing message:{' '}
+                              <strong className="text-foreground">
+                                &ldquo;{editingMsg.body.slice(0, 90)}&rdquo;
+                              </strong>
+                            </>
+                          ) : (
+                            <>
+                              Replying to{' '}
+                              <strong className="text-foreground">{replyTo?.senderFirstName}</strong>:{' '}
+                              &ldquo;{(replyTo?.body || '[Attachment]').slice(0, 90)}&rdquo;
+                            </>
+                          )}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        aria-label={editingMsg ? 'Cancel editing' : 'Cancel reply'}
+                        onClick={() => {
+                          setReplyTo(null);
+                          setEditingMsg(null);
+                          if (editingMsg) {
+                            setComposerText('');
+                            if (textareaRef.current) textareaRef.current.style.height = 'auto';
+                          }
+                        }}
+                        className="hover:text-foreground cursor-pointer shrink-0"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
                     </div>
-                    <button
-                      type="button"
-                      aria-label={editingMsg ? 'Cancel editing' : 'Cancel reply'}
-                      onClick={() => {
-                        setReplyTo(null);
-                        setEditingMsg(null);
-                        if (editingMsg) {
-                          setComposerText('');
-                          if (textareaRef.current) textareaRef.current.style.height = 'auto';
+                  )}
+
+                  {/* Staged Rounded-Square File & Quote Cards (consistent with Support Chat) */}
+                  {(pendingAttachments.length > 0 || pendingQuoteShare) && (() => {
+                    const pendingPreviewables: SupportPreviewableAttachment[] = pendingAttachments
+                      .filter((item) => item.kind !== 'audio' && Boolean(item.previewUrl))
+                      .map((item) => ({
+                        id: item.id,
+                        fileName: item.fileName,
+                        mimeType: item.mimeType,
+                        kind: item.kind,
+                        sizeBytes: item.sizeBytes,
+                        signedUrl: item.previewUrl ?? null,
+                      }));
+
+                    return (
+                      <div className="flex flex-wrap gap-2.5 px-4 pt-3 pb-2.5 border-b border-border/50 bg-muted/20">
+                        {pendingQuoteShare &&
+                          (pendingQuoteShare.mode === 'pdf_snapshot' ? (
+                            <SupportFileCard
+                              fileName={`${pendingQuoteShare.quoteName}.pdf`}
+                              mimeType="application/pdf"
+                              sizeBytes={0}
+                              subtitle={pendingQuoteShare.includePricing ? 'Static PDF · Priced' : 'Static PDF · No Price'}
+                              variant="composer"
+                              onPreview={() => {
+                                const qs = pendingQuoteShare.includePricing ? '' : '?pricing=false';
+                                window.open(
+                                  `/quote/preview/${encodeURIComponent(pendingQuoteShare.quoteId)}${qs}`,
+                                  '_blank',
+                                  'noopener,noreferrer'
+                                );
+                              }}
+                              onRemove={() => setPendingQuoteShare(null)}
+                            />
+                          ) : (
+                            <SupportFileCard
+                              fileName={pendingQuoteShare.quoteName}
+                              mimeType="application/octet-stream"
+                              sizeBytes={0}
+                              subtitle={
+                                pendingQuoteShare.grantReadAccess
+                                  ? 'Live · Read-Only'
+                                  : 'Live Quote Card'
+                              }
+                              badgeOverride="QUOTE"
+                              badgeClassOverride="bg-primary text-primary-foreground"
+                              stageClassOverride="bg-primary/10 dark:bg-primary/15 border-primary/25"
+                              stageIconOverride={<Layers className="h-7 w-7 text-primary" />}
+                              variant="composer"
+                              onPreview={() => {
+                                window.open(
+                                  `/quote/preview/${encodeURIComponent(pendingQuoteShare.quoteId)}`,
+                                  '_blank',
+                                  'noopener,noreferrer'
+                                );
+                              }}
+                              onRemove={() => setPendingQuoteShare(null)}
+                            />
+                          ))}
+
+                        {pendingAttachments.map((att) => {
+                          const previewIdx = pendingPreviewables.findIndex((p) => p.id === att.id);
+                          return (
+                            <SupportFileCard
+                              key={att.id}
+                              fileName={att.fileName}
+                              mimeType={att.mimeType}
+                              sizeBytes={att.sizeBytes}
+                              thumbnailUrl={att.kind === 'image' ? att.previewUrl : null}
+                              variant="composer"
+                              onPreview={
+                                previewIdx >= 0
+                                  ? () =>
+                                      setPreviewState({
+                                        open: true,
+                                        items: pendingPreviewables,
+                                        index: previewIdx,
+                                      })
+                                  : undefined
+                              }
+                              onRemove={() => {
+                                if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
+                                setPendingAttachments((prev) => prev.filter((x) => x.id !== att.id));
+                                void deletePendingChatAttachment(att.id);
+                              }}
+                            />
+                          );
+                        })}
+                      </div>
+                    );
+                  })()}
+
+                  {/* Message Textarea */}
+                  <div className="px-4 pt-3 pb-1.5">
+                    <textarea
+                      ref={textareaRef}
+                      rows={1}
+                      value={composerText}
+                      maxLength={4000}
+                      disabled={sendMutation.isPending}
+                      onChange={(e) => {
+                        setComposerText(e.target.value);
+                        setMentionActiveIdx(0);
+                        adjustTextareaHeight();
+                      }}
+                      onPaste={(e) => {
+                        if (editingMsg || isRecording) return;
+                        const files = Array.from(e.clipboardData.files || []).filter((f) =>
+                          f.type.startsWith('image/')
+                        );
+                        if (files.length > 0) {
+                          e.preventDefault();
+                          void handleFilesSelected(files);
                         }
                       }}
-                      className="text-muted-foreground hover:text-foreground cursor-pointer"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                )}
+                      onKeyDown={(e) => {
+                        if (mentionCandidates.length > 0) {
+                          if (e.key === 'ArrowDown') {
+                            e.preventDefault();
+                            setMentionActiveIdx((prev) => (prev + 1) % mentionCandidates.length);
+                            return;
+                          }
+                          if (e.key === 'ArrowUp') {
+                            e.preventDefault();
+                            setMentionActiveIdx(
+                              (prev) => (prev - 1 + mentionCandidates.length) % mentionCandidates.length
+                            );
+                            return;
+                          }
+                          if (e.key === 'Enter' || e.key === 'Tab') {
+                            e.preventDefault();
+                            const picked = mentionCandidates[safeMentionIdx];
+                            if (picked) insertMention(picked);
+                            return;
+                          }
+                          if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setComposerText((prev) => prev.replace(/(^|\s)@[A-Za-z0-9._-]*$/, '$1'));
+                            return;
+                          }
+                        }
 
-                {/* Pending Quote Share Chip */}
-                {pendingQuoteShare && (
-                  <div className="flex items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/10 px-3 py-1.5 text-xs">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <Share2 className="h-3.5 w-3.5 text-primary shrink-0" />
-                      <span className="font-semibold text-foreground truncate">
-                        {pendingQuoteShare.quoteName}
-                      </span>
-                      <span className="shrink-0 rounded-md bg-background/80 px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
-                        {pendingQuoteShare.mode === 'live_card'
-                          ? pendingQuoteShare.grantReadAccess
-                            ? 'Live Card + Read Access'
-                            : 'Live Card'
-                          : 'Static PDF Copy'}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      aria-label="Remove attached quote"
-                      onClick={() => setPendingQuoteShare(null)}
-                      className="text-muted-foreground hover:text-foreground cursor-pointer"
-                    >
-                      <X className="h-3.5 w-3.5" />
-                    </button>
+                        if (e.key === 'Enter' && !e.shiftKey && !isMobile) {
+                          e.preventDefault();
+                          if (canSend) sendMutation.mutate();
+                        }
+                      }}
+                      placeholder={
+                        isRecording
+                          ? `Recording voice note (${formatDuration(recordingElapsedSec)})... click Stop when done`
+                          : editingMsg
+                            ? 'Edit your message...'
+                            : 'Write a message, attach files/quotes, or type @ to mention...'
+                      }
+                      className="w-full resize-none bg-transparent text-sm text-foreground placeholder:text-muted-foreground outline-none leading-relaxed max-h-[150px] overflow-y-auto"
+                    />
                   </div>
-                )}
 
-                {/* Pending File Cards */}
-                {pendingAttachments.length > 0 && (
-                  <div className="flex flex-wrap gap-2">
-                    {pendingAttachments.map((att) => (
-                      <SupportFileCard
-                        key={att.id}
-                        fileName={att.fileName}
-                        mimeType={att.mimeType}
-                        sizeBytes={att.sizeBytes}
-                        thumbnailUrl={att.previewUrl}
-                        variant="composer"
-                        onRemove={() => {
-                          if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
-                          setPendingAttachments((prev) => prev.filter((x) => x.id !== att.id));
-                          void deletePendingChatAttachment(att.id);
-                        }}
+                  {/* Bottom Toolbar */}
+                  <div className="flex items-center justify-between gap-2 px-3 pb-2.5 pt-1">
+                    <div className="flex items-center gap-1">
+                      <input
+                        ref={fileInputRef}
+                        type="file"
+                        multiple
+                        accept={CHAT_FILE_ACCEPT}
+                        onChange={(e) => void handleFilesSelected(e.target.files)}
+                        className="hidden"
                       />
-                    ))}
-                  </div>
-                )}
-
-                {/* Inline Voice Recording Bar */}
-                {isRecording && (
-                  <div className="flex items-center justify-between gap-2 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs">
-                    <div className="flex items-center gap-2 font-semibold text-destructive">
-                      <span className="h-2.5 w-2.5 rounded-full bg-destructive animate-pulse" />
-                      <span>Recording voice note · {formatDuration(recordingElapsedSec)}</span>
-                    </div>
-                    <div className="flex items-center gap-1.5">
                       <Button
                         type="button"
-                        size="xs"
+                        size="icon-sm"
                         variant="ghost"
-                        onClick={stopAndDiscardRecording}
-                        className="text-muted-foreground hover:text-destructive"
+                        disabled={isUploading || isRecording || Boolean(editingMsg)}
+                        onClick={() => fileInputRef.current?.click()}
+                        title="Attach image, PDF, CSV, Office doc, or audio (up to 10 MB)"
+                        aria-label="Attach file"
+                        className="rounded-full"
                       >
-                        <Trash2 className="h-3.5 w-3.5 mr-1" /> Cancel
+                        {isUploading ? (
+                          <Loader2 className="h-4 w-4 animate-spin text-primary" />
+                        ) : (
+                          <Paperclip className="h-4 w-4" />
+                        )}
                       </Button>
+
                       <Button
                         type="button"
-                        size="xs"
-                        variant="destructive"
-                        onClick={stopAndAttachRecording}
+                        size="icon-sm"
+                        variant="ghost"
+                        disabled={isRecording || Boolean(editingMsg)}
+                        onClick={() => setShareQuoteOpen(true)}
+                        title="Share quote card or static PDF copy"
+                        aria-label="Share quote"
+                        className="rounded-full"
                       >
-                        <Square className="h-3 w-3 mr-1" /> Stop &amp; Attach
+                        <Share2 className="h-4 w-4" />
+                      </Button>
+
+                      <Button
+                        type="button"
+                        size={isRecording ? 'sm' : 'icon-sm'}
+                        variant={isRecording ? 'destructive' : 'ghost'}
+                        disabled={isUploading || Boolean(editingMsg)}
+                        onClick={() =>
+                          isRecording ? stopAndAttachRecording() : void startVoiceRecording()
+                        }
+                        title={isRecording ? 'Stop and attach recording' : 'Record voice message'}
+                        aria-label={isRecording ? 'Stop and attach recording' : 'Record voice message'}
+                        aria-pressed={isRecording}
+                        className="rounded-full gap-1.5"
+                      >
+                        {isRecording ? (
+                          <>
+                            <Square className="h-3 w-3 fill-current" />
+                            <span className="font-mono text-xs tabular-nums">
+                              {formatDuration(recordingElapsedSec)}
+                            </span>
+                          </>
+                        ) : (
+                          <Mic className="h-4 w-4" />
+                        )}
+                      </Button>
+
+                      {isRecording && (
+                        <Button
+                          type="button"
+                          size="icon-sm"
+                          variant="ghost"
+                          onClick={() => {
+                            stopAndDiscardRecording();
+                            toast.info('Voice recording discarded.');
+                          }}
+                          title="Discard recording"
+                          aria-label="Discard voice recording"
+                          className="rounded-full text-muted-foreground hover:text-destructive"
+                        >
+                          <X className="h-4 w-4" />
+                        </Button>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2.5">
+                      <LetterLimit current={composerText.length} max={4000} />
+                      <Button
+                        type="button"
+                        size="icon-sm"
+                        disabled={!canSend}
+                        onClick={() => sendMutation.mutate()}
+                        aria-label={editingMsg ? 'Save edited message' : 'Send message'}
+                        className="rounded-full h-8 w-8"
+                      >
+                        {sendMutation.isPending ? (
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                        ) : (
+                          <ArrowUp className="h-4 w-4" />
+                        )}
                       </Button>
                     </div>
                   </div>
-                )}
-
-                {/* Input Row */}
-                <div className="flex items-end gap-1.5 rounded-2xl border border-border bg-background p-1.5 focus-within:ring-2 focus-within:ring-ring/40">
-                  <input
-                    ref={fileInputRef}
-                    type="file"
-                    multiple
-                    accept={CHAT_FILE_ACCEPT}
-                    onChange={(e) => void handleFilesSelected(e.target.files)}
-                    className="hidden"
-                  />
-                  <Button
-                    type="button"
-                    size="icon-sm"
-                    variant="ghost"
-                    disabled={isUploading || isRecording || Boolean(editingMsg)}
-                    onClick={() => fileInputRef.current?.click()}
-                    title="Attach image, PDF, CSV, Office doc, or audio"
-                    aria-label="Attach file"
-                    className="h-8 w-8 rounded-xl shrink-0"
-                  >
-                    {isUploading ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <Paperclip className="h-4 w-4" />
-                    )}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="icon-sm"
-                    variant="ghost"
-                    disabled={isRecording || Boolean(editingMsg)}
-                    onClick={() => setShareQuoteOpen(true)}
-                    title="Share quote card or PDF copy"
-                    aria-label="Share quote"
-                    className="h-8 w-8 rounded-xl shrink-0"
-                  >
-                    <Share2 className="h-4 w-4" />
-                  </Button>
-                  <Button
-                    type="button"
-                    size="icon-sm"
-                    variant={isRecording ? 'destructive' : 'ghost'}
-                    disabled={isUploading || Boolean(editingMsg)}
-                    onClick={() => (isRecording ? stopAndAttachRecording() : void startVoiceRecording())}
-                    title={isRecording ? 'Stop and attach voice note' : 'Record voice note'}
-                    aria-label={isRecording ? 'Stop recording voice note' : 'Record voice note'}
-                    aria-pressed={isRecording}
-                    className="h-8 w-8 rounded-xl shrink-0"
-                  >
-                    {isRecording ? <Square className="h-3.5 w-3.5" /> : <Mic className="h-4 w-4" />}
-                  </Button>
-
-                  <textarea
-                    ref={textareaRef}
-                    rows={1}
-                    value={composerText}
-                    onChange={(e) => {
-                      setComposerText(e.target.value);
-                      setMentionActiveIdx(0);
-                      adjustTextareaHeight();
-                    }}
-                    onPaste={(e) => {
-                      if (editingMsg || isRecording) return;
-                      const files = Array.from(e.clipboardData.files || []).filter((f) =>
-                        f.type.startsWith('image/')
-                      );
-                      if (files.length > 0) {
-                        e.preventDefault();
-                        void handleFilesSelected(files);
-                      }
-                    }}
-                    onKeyDown={(e) => {
-                      if (mentionCandidates.length > 0) {
-                        if (e.key === 'ArrowDown') {
-                          e.preventDefault();
-                          setMentionActiveIdx((prev) => (prev + 1) % mentionCandidates.length);
-                          return;
-                        }
-                        if (e.key === 'ArrowUp') {
-                          e.preventDefault();
-                          setMentionActiveIdx(
-                            (prev) => (prev - 1 + mentionCandidates.length) % mentionCandidates.length
-                          );
-                          return;
-                        }
-                        if (e.key === 'Enter' || e.key === 'Tab') {
-                          e.preventDefault();
-                          const picked = mentionCandidates[safeMentionIdx];
-                          if (picked) insertMention(picked);
-                          return;
-                        }
-                        if (e.key === 'Escape') {
-                          e.preventDefault();
-                          setComposerText((prev) => prev.replace(/(^|\s)@[A-Za-z0-9._-]*$/, '$1'));
-                          return;
-                        }
-                      }
-
-                      if (e.key === 'Enter' && !e.shiftKey && !isMobile) {
-                        e.preventDefault();
-                        if (canSend) sendMutation.mutate();
-                      }
-                    }}
-                    placeholder={
-                      editingMsg
-                        ? 'Edit your message...'
-                        : 'Write a message... Type @ to mention a teammate'
-                    }
-                    className="flex-1 resize-none bg-transparent py-1.5 px-1 text-sm text-foreground placeholder:text-muted-foreground outline-none max-h-32 overflow-y-auto"
-                  />
-
-                  <Button
-                    type="button"
-                    size="icon-sm"
-                    disabled={!canSend}
-                    onClick={() => sendMutation.mutate()}
-                    className="h-8 w-8 rounded-xl shrink-0"
-                    aria-label={editingMsg ? 'Save edited message' : 'Send message'}
-                  >
-                    {sendMutation.isPending ? (
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                    ) : (
-                      <Send className="h-4 w-4" />
-                    )}
-                  </Button>
                 </div>
               </div>
             </>

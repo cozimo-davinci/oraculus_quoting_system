@@ -1,3 +1,4 @@
+import type { ReactNode } from 'react';
 import {
   Eye,
   File,
@@ -44,6 +45,16 @@ interface SupportFileCardProps {
   fileName: string;
   mimeType: string;
   sizeBytes: number;
+  /** Optional subtitle overriding formatted byte size (e.g. 'Static PDF · Priced' or 'Live · Read-Only') */
+  subtitle?: string;
+  /** Optional badge label override (e.g. 'QUOTE' for live quote shares) */
+  badgeOverride?: string;
+  /** Optional badge color class override */
+  badgeClassOverride?: string;
+  /** Optional stage background class override */
+  stageClassOverride?: string;
+  /** Optional stage icon override */
+  stageIconOverride?: ReactNode;
   /** Optional local or signed image thumbnail URL (used for pending image cards in composer) */
   thumbnailUrl?: string | null;
   /** Visual variant inside composer vs inside user/incoming chat bubble */
@@ -65,6 +76,11 @@ export function SupportFileCard({
   fileName,
   mimeType,
   sizeBytes,
+  subtitle,
+  badgeOverride,
+  badgeClassOverride,
+  stageClassOverride,
+  stageIconOverride,
   thumbnailUrl,
   variant = 'composer',
   onPreview,
@@ -88,7 +104,9 @@ export function SupportFileCard({
       <div
         className={cn(
           'relative flex h-[72px] w-full items-center justify-center overflow-hidden rounded-xl border',
-          isImageThumb ? 'border-black/10 dark:border-white/10 bg-muted/50' : meta.stageClass
+          isImageThumb
+            ? 'border-black/10 dark:border-white/10 bg-muted/50'
+            : stageClassOverride || meta.stageClass
         )}
       >
         {isImageThumb ? (
@@ -100,7 +118,9 @@ export function SupportFileCard({
           />
         ) : (
           <div className="flex flex-col items-center justify-center gap-1">
-            <FileTypeIcon iconKind={meta.iconKind} className={cn('h-7 w-7', meta.iconClass)} />
+            {stageIconOverride ?? (
+              <FileTypeIcon iconKind={meta.iconKind} className={cn('h-7 w-7', meta.iconClass)} />
+            )}
           </div>
         )}
 
@@ -108,10 +128,10 @@ export function SupportFileCard({
         <span
           className={cn(
             'absolute bottom-1.5 left-1.5 rounded-md px-1.5 py-0.5 font-mono text-[9px] font-bold uppercase tracking-wide shadow-xs',
-            meta.badgeClass
+            badgeClassOverride || meta.badgeClass
           )}
         >
-          {meta.badge}
+          {badgeOverride || meta.badge}
         </span>
 
         {/* Subtle hover preview indicator */}
@@ -122,13 +142,13 @@ export function SupportFileCard({
         )}
       </div>
 
-      {/* Lower metadata: filename + size */}
+      {/* Lower metadata: filename + size/subtitle */}
       <div className="w-full space-y-0.5 px-0.5 pt-1.5 text-left">
         <div className="truncate text-[11px] font-semibold leading-tight text-foreground" title={fileName}>
           {fileName}
         </div>
         <div className="truncate font-mono text-[10px] tabular-nums text-muted-foreground">
-          {disabled ? 'Unavailable' : formatBytes(sizeBytes)}
+          {disabled ? 'Unavailable' : subtitle || formatBytes(sizeBytes)}
         </div>
       </div>
     </>

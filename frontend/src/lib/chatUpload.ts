@@ -51,6 +51,7 @@ export async function uploadChatAttachment(
       sizeBytes: number;
       contentUrl: string;
     }>(initRes.uploadUrl.slice(4), file, {
+      timeout: 60_000,
       headers: {
         'Content-Type': initRes.mimeType,
       },
@@ -85,7 +86,8 @@ export async function uploadChatAttachment(
     kind: initRes.kind,
     sizeBytes: putData.sizeBytes || file.size,
     durationSec: opts?.durationSec ?? null,
-    previewUrl: initRes.kind === 'image' ? URL.createObjectURL(file) : null,
+    // Create local object URL for all non-audio files so users can preview images, PDFs, and text/CSV before sending
+    previewUrl: initRes.kind !== 'audio' ? URL.createObjectURL(file) : null,
   };
 }
 

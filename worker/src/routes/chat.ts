@@ -30,11 +30,11 @@ import {
   MAX_CHAT_AUDIO_BYTES,
   MAX_DAILY_CHAT_UPLOAD_BYTES,
   MAX_PENDING_CHAT_UPLOADS,
-  createByteLimitStream,
   extractFirstName,
   extractSafeLinks,
   normalizeChatMime,
   parseSingleByteRange,
+  readBoundedStream,
   sanitizeAttachmentFileName,
   verifyAttachmentMagicBytes,
 } from '../services/messaging/textUtils';
@@ -1257,10 +1257,40 @@ chatRoutes.put('/attachments/:id/upload', async (c) => {
   }
 
   const storageKey = String(att.storage_key);
+  let r2Stored = false;
   try {
     // Enforce hard byte cap on chunked streams too (closes Transfer-Encoding: chunked bypass)
-    const boundedStream = c.req.raw.body.pipeThrough(createByteLimitStream(rule.maxBytes));
-    const putObj = await c.env.CHAT_MEDIA_BUCKET.put(storageKey, boundedStream, {
+    // and collect into an exact-length Uint8Array required by Cloudflare R2Bucket.put()
+    const bytes = await readBoundedStream(c.req.raw.body, rule.maxBytes);
+
+    if (bytes.byteLength <= 0 || bytes.byteLength > rule.maxBytes) {
+      await adminDb.from('chat_attachments').update({ status: 'deleted' }).eq('id', id);
+      return c.json({ error: 'Uploaded file failed size verification' }, 413);
+    }
+
+    // Re-check 24h quota against authoritative byte size (blocks declared sizeBytes: 1 spoofing)
+    const declaredBytes = Number(att.size_bytes || 0);
+    const used24h = await getUserDailyChatUploadBytes(c.env, actor.userId);
+    const effective24h = used24h - declaredBytes + bytes.byteLength;
+    if (effective24h > MAX_DAILY_CHAT_UPLOAD_BYTES) {
+      await adminDb.from('chat_attachments').update({ status: 'deleted', size_bytes: bytes.byteLength }).eq('id', id);
+      return c.json({ error: 'Daily chat upload quota (100 MB / 24h) exceeded.' }, 429);
+    }
+
+    // Inspect up to 4 KiB in-memory BEFORE writing to R2 (magic-byte / BOM-stripped XSS check)
+    const inspectLen = att.kind === 'file' ? 4096 : 64;
+    if (!verifyAttachmentMagicBytes(String(att.mime_type), bytes.subarray(0, inspectLen))) {
+      await adminDb.from('chat_attachments').update({ status: 'deleted', size_bytes: bytes.byteLength }).eq('id', id);
+      logJson('warn', {
+        requestId: c.get('requestId'),
+        event: 'chat_upload_magic_bytes_rejected',
+        actorUserId: actor.userId,
+        mimeType: att.mime_type,
+      });
+      return c.json({ error: 'File content does not match declared file type' }, 400);
+    }
+
+    const putObj = await c.env.CHAT_MEDIA_BUCKET.put(storageKey, bytes, {
       httpMetadata: {
         contentType: String(att.mime_type),
       },
@@ -1270,40 +1300,11 @@ chatRoutes.put('/attachments/:id/upload', async (c) => {
         uploaderId: actor.userId,
       },
     });
-
-    if (!putObj || putObj.size <= 0 || putObj.size > rule.maxBytes) {
-      await c.env.CHAT_MEDIA_BUCKET.delete(storageKey).catch(() => {});
+    if (!putObj) {
       await adminDb.from('chat_attachments').update({ status: 'deleted' }).eq('id', id);
-      return c.json({ error: 'Uploaded file failed size verification' }, 413);
+      return c.json({ error: 'Failed to store uploaded file' }, 500);
     }
-
-    // Re-check 24h quota against authoritative R2 byte size (blocks declared sizeBytes: 1 spoofing)
-    const declaredBytes = Number(att.size_bytes || 0);
-    const used24h = await getUserDailyChatUploadBytes(c.env, actor.userId);
-    const effective24h = used24h - declaredBytes + putObj.size;
-    if (effective24h > MAX_DAILY_CHAT_UPLOAD_BYTES) {
-      await c.env.CHAT_MEDIA_BUCKET.delete(storageKey).catch(() => {});
-      await adminDb.from('chat_attachments').update({ status: 'deleted', size_bytes: putObj.size }).eq('id', id);
-      return c.json({ error: 'Daily chat upload quota (100 MB / 24h) exceeded.' }, 429);
-    }
-
-    // Inspect up to 4 KiB directly from R2 for magic-byte / BOM-stripped text/CSV/JSON validation
-    const inspectLen = att.kind === 'file' ? 4096 : 64;
-    const headChunk = await c.env.CHAT_MEDIA_BUCKET.get(storageKey, {
-      range: { offset: 0, length: inspectLen },
-    });
-    const headBuf = headChunk ? new Uint8Array(await headChunk.arrayBuffer()) : new Uint8Array();
-    if (!verifyAttachmentMagicBytes(String(att.mime_type), headBuf)) {
-      await c.env.CHAT_MEDIA_BUCKET.delete(storageKey).catch(() => {});
-      await adminDb.from('chat_attachments').update({ status: 'deleted', size_bytes: putObj.size }).eq('id', id);
-      logJson('warn', {
-        requestId: c.get('requestId'),
-        event: 'chat_upload_magic_bytes_rejected',
-        actorUserId: actor.userId,
-        mimeType: att.mime_type,
-      });
-      return c.json({ error: 'File content does not match declared file type' }, 400);
-    }
+    r2Stored = true;
 
     // Atomically mark 'uploaded' so repeat uploads fail and only verified blobs can be attached/read
     const { data: transitioned, error: updErr } = await adminDb
@@ -1336,7 +1337,9 @@ chatRoutes.put('/attachments/:id/upload', async (c) => {
       contentUrl: `/api/chat/attachments/${id}/content`,
     });
   } catch (err) {
-    await c.env.CHAT_MEDIA_BUCKET.delete(storageKey).catch(() => {});
+    if (r2Stored) {
+      await c.env.CHAT_MEDIA_BUCKET.delete(storageKey).catch(() => {});
+    }
     await adminDb.from('chat_attachments').update({ status: 'deleted' }).eq('id', id);
     if ((err as Error).message === 'PAYLOAD_TOO_LARGE') {
       return c.json({ error: 'Uploaded file exceeds allowed size limit' }, 413);

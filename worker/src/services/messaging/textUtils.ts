@@ -181,21 +181,41 @@ export function parseSingleByteRange(rangeHeader: string, totalSize: number): Pa
 }
 
 /**
- * Wraps a ReadableStream and aborts immediately if streamed bytes exceed `maxBytes`
- * (closes Transfer-Encoding: chunked upload size bypasses).
+ * Reads a ReadableStream into a fixed-length Uint8Array while enforcing a hard byte cap
+ * (aborts immediately on Transfer-Encoding: chunked oversizes, and produces an exact-length
+ * buffer required by Cloudflare R2Bucket.put()).
  */
-export function createByteLimitStream(maxBytes: number): TransformStream<Uint8Array, Uint8Array> {
-  let seen = 0;
-  return new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      seen += chunk.byteLength;
-      if (seen > maxBytes) {
-        controller.error(new Error('PAYLOAD_TOO_LARGE'));
-        return;
+export async function readBoundedStream(
+  stream: ReadableStream<Uint8Array>,
+  maxBytes: number
+): Promise<Uint8Array> {
+  const reader = stream.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error('PAYLOAD_TOO_LARGE');
       }
-      controller.enqueue(chunk);
-    },
-  });
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
 }
 
 /**

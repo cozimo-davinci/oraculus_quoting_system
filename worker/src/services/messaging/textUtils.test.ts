@@ -4,6 +4,7 @@ import {
   extractSafeLinks,
   normalizeChatMime,
   parseSingleByteRange,
+  readBoundedStream,
   sanitizeAttachmentFileName,
   verifyAttachmentMagicBytes,
 } from './textUtils';
@@ -59,6 +60,26 @@ describe('messaging/textUtils security & parsing', () => {
     expect(parseSingleByteRange('bytes=-0', 1000)).toBeNull();
     expect(parseSingleByteRange('items=0-10', 1000)).toBeNull();
     expect(parseSingleByteRange('bytes=0-10', 0)).toBeNull();
+  });
+
+  it('reads bounded streams into exact Uint8Array and aborts on oversize', async () => {
+    const makeStream = (parts: Uint8Array[]) =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          for (const p of parts) controller.enqueue(p);
+          controller.close();
+        },
+      });
+
+    const ok = await readBoundedStream(
+      makeStream([new Uint8Array([1, 2]), new Uint8Array([3, 4, 5])]),
+      5
+    );
+    expect(Array.from(ok)).toEqual([1, 2, 3, 4, 5]);
+
+    await expect(
+      readBoundedStream(makeStream([new Uint8Array([1, 2, 3]), new Uint8Array([4, 5, 6])]), 5)
+    ).rejects.toThrow('PAYLOAD_TOO_LARGE');
   });
 
   it('extracts only http(s) links and sanitizes filenames', () => {

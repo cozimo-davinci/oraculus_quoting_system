@@ -20,7 +20,7 @@ import {
   fetchUserProfile,
 } from '../auth/session';
 import { pushRealtimeEvent } from '../realtime/client';
-import { emitPersonalNotification } from '../services/notificationService';
+import { emitPersonalNotification, emitPersonalNotificationsBatch } from '../services/notificationService';
 
 export const supportRoutes = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
@@ -963,8 +963,9 @@ supportRoutes.post('/messages', async (c) => {
           .filter((sid) => sid !== actor.userId);
         if (sysIds.length > 0) {
           await pushRealtimeEvent(c.env, { userIds: [...sysIds, actor.userId] }, { type: 'support_updated' });
-          for (const sid of sysIds) {
-            await emitPersonalNotification(c.env, {
+          await emitPersonalNotificationsBatch(
+            c.env,
+            sysIds.map((sid) => ({
               recipientUserId: sid,
               actorUserId: actor.userId,
               actorName: senderName,
@@ -977,8 +978,8 @@ supportRoutes.post('/messages', async (c) => {
               coalesceKey: `support:${threadUserId}`,
               countsTowardBadge: false,
               coalesceWindowSeconds: 600,
-            });
-          }
+            }))
+          );
         }
       }
     })();
@@ -1594,6 +1595,16 @@ supportRoutes.post('/messages/read', async (c) => {
       .select('id');
 
     if (error) throw error;
+
+    // Also mark corresponding Personal Inbox support notifications read so they do not trigger offline email digests
+    const adminDb = createAdminSupabase(c.env);
+    await adminDb
+      .from('user_notifications')
+      .update({ read_at: new Date().toISOString() })
+      .eq('recipient_user_id', actor.userId)
+      .eq('category', 'support')
+      .eq('entity_id', threadUserId)
+      .is('read_at', null);
 
     return c.json({ success: true, markedCount: data?.length ?? 0 });
   } catch (err) {

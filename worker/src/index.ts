@@ -37,20 +37,24 @@ function checkLocalRateLimit(key: string, maxRequests: number, windowMs: number)
   return true;
 }
 
-// Request correlation ID & structured latency logging
+// Request correlation ID & structured latency logging (skip header mutation on immutable 101 WebSocket upgrades)
 app.use('/api/*', async (c, next) => {
   const requestId = c.req.header('cf-ray') || crypto.randomUUID();
   c.set('requestId', requestId);
-  c.header('X-Request-Id', requestId);
+  const isWsUpgrade = c.req.path === '/api/realtime/ws';
+  if (!isWsUpgrade) {
+    c.header('X-Request-Id', requestId);
+  }
 
   const startedAt = Date.now();
   await next();
 
-  // Emit X-Catalog-Version on non-OPTIONS 2xx responses ONLY when already cached (zero DB queries on errors/preflights)
-  if (c.req.method !== 'OPTIONS' && c.res.status >= 200 && c.res.status < 300 && !c.res.headers.get('X-Catalog-Version')) {
-    const cachedVer = getCachedCatalogVersion();
-    if (cachedVer) {
-      c.header('X-Catalog-Version', cachedVer);
+  if (!isWsUpgrade && c.res.status !== 101) {
+    if (c.req.method !== 'OPTIONS' && c.res.status >= 200 && c.res.status < 300 && !c.res.headers.get('X-Catalog-Version')) {
+      const cachedVer = getCachedCatalogVersion();
+      if (cachedVer) {
+        c.header('X-Catalog-Version', cachedVer);
+      }
     }
   }
 
@@ -66,10 +70,14 @@ app.use('/api/*', async (c, next) => {
   });
 });
 
-app.use('/api/*', secureHeaders());
+app.use('/api/*', async (c, next) => {
+  if (c.req.path === '/api/realtime/ws') return next();
+  return secureHeaders()(c, next);
+});
 
 // Strict CORS — same-origin in production; explicit allowlist only via ALLOWED_ORIGINS (never default to localhost in prod)
 app.use('/api/*', async (c, next) => {
+  if (c.req.path === '/api/realtime/ws') return next();
   const allowed = (c.env.ALLOWED_ORIGINS || '')
     .split(',')
     .map((o) => o.trim())
@@ -153,8 +161,13 @@ app.use('/api/*', async (c, next) => {
       c.header('X-RateLimit-Limit', '30');
       return c.json({ error: 'Too many AI requests. Please slow down.' }, 429);
     }
-  } else if (path === '/api/support/attachments/sign' && !isRead) {
-    const ok = await enforceRateLimit(c.env.PDF_RATE_LIMITER, `sup_up:${subject}`, 20);
+  } else if (
+    (path === '/api/support/attachments/sign' ||
+      path === '/api/chat/attachments/init' ||
+      (path.startsWith('/api/chat/attachments/') && path.endsWith('/upload'))) &&
+    !isRead
+  ) {
+    const ok = await enforceRateLimit(c.env.PDF_RATE_LIMITER, `chat_up:${subject}`, 20);
     if (!ok) {
       c.header('Retry-After', '30');
       c.header('X-RateLimit-Limit', '20');

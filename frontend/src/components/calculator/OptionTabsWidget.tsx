@@ -295,15 +295,17 @@ function LineItemRow({
                                 Duplicate
                             </DropdownMenu.Item>
                             <DropdownMenu.Item
+                                disabled={!canEdit}
                                 onSelect={onCopy}
-                                className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent"
+                                className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent data-[disabled]:opacity-40 data-[disabled]:pointer-events-none"
                             >
                                 <Clipboard className="w-3.5 h-3.5 text-muted-foreground" />
                                 Copy
                             </DropdownMenu.Item>
                             <DropdownMenu.Item
+                                disabled={!canEdit}
                                 onSelect={onCopyToQuotes}
-                                className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent"
+                                className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent data-[disabled]:opacity-40 data-[disabled]:pointer-events-none"
                             >
                                 <CopyPlus className="w-3.5 h-3.5 text-primary" />
                                 Copy to Quote(s)...

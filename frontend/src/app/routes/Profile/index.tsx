@@ -85,7 +85,7 @@ export default function Profile() {
           <div>
             <h1 className="text-2xl font-bold tracking-tight text-foreground">Profile &amp; Settings</h1>
             <p className="text-sm text-muted-foreground mt-0.5">
-              Manage your account identity, appearance, and language preferences.
+              Manage your account identity, appearance, language, and notification preferences.
             </p>
           </div>
 
@@ -201,7 +201,7 @@ export default function Profile() {
       <div className="border-b border-border/80 pb-4">
         <h1 className="text-2xl font-bold tracking-tight text-foreground">Profile &amp; Settings</h1>
         <p className="text-sm text-muted-foreground mt-0.5">
-          Manage your account identity, appearance, and language preferences.
+          Manage your account identity, appearance, language, and notification preferences.
         </p>
       </div>
 

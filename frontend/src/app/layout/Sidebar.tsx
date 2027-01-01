@@ -46,7 +46,7 @@ const NAV_GROUPS: Array<{ label: string; items: NavItemDef[] }> = [
     label: 'Workspace',
     items: [
       { title: 'Dashboard', url: '/dashboard', icon: LayoutDashboard },
-      { title: 'Inbox', url: '/inbox/personal', matchPrefix: '/inbox', icon: Inbox, badgeKey: 'inboxUnread' },
+      { title: 'Inbox', url: '/inbox/personal', matchPrefix: '/inbox', icon: Inbox },
       { title: 'Dalibor', url: '/assistant', matchPrefix: '/assistant', icon: Bot },
     ],
   },

@@ -3,6 +3,7 @@ import {
   CHAT_MIME_ALLOWLIST,
   extractSafeLinks,
   normalizeChatMime,
+  parseSingleByteRange,
   sanitizeAttachmentFileName,
   verifyAttachmentMagicBytes,
 } from './textUtils';
@@ -35,6 +36,29 @@ describe('messaging/textUtils security & parsing', () => {
     expect(verifyAttachmentMagicBytes('text/csv', enc.encode('col1,col2\n1,2\n'))).toBe(true);
     expect(verifyAttachmentMagicBytes('text/plain', enc.encode('<svg onload=alert(1)>'))).toBe(false);
     expect(verifyAttachmentMagicBytes('text/plain', enc.encode('<!DOCTYPE html><script>alert(1)</script>'))).toBe(false);
+    // UTF-8 BOM + whitespace padding before HTML/SVG payload must also be rejected
+    const bom = new Uint8Array([0xef, 0xbb, 0xbf]);
+    const paddedHtml = enc.encode('   \n\t  <!-- pad -->   <script>alert(1)</script>');
+    const bomPadded = new Uint8Array(bom.length + paddedHtml.length);
+    bomPadded.set(bom, 0);
+    bomPadded.set(paddedHtml, bom.length);
+    expect(verifyAttachmentMagicBytes('text/plain', bomPadded)).toBe(false);
+    expect(verifyAttachmentMagicBytes('text/csv', enc.encode('   \n <svg xmlns="http://www.w3.org/2000/svg"></svg>'))).toBe(false);
+  });
+
+  it('parses RFC 9110 single byte ranges and rejects malformed or out-of-bounds ranges', () => {
+    expect(parseSingleByteRange('bytes=0-499', 1000)).toEqual({ start: 0, end: 499, length: 500 });
+    expect(parseSingleByteRange('bytes=500-', 1000)).toEqual({ start: 500, end: 999, length: 500 });
+    expect(parseSingleByteRange('bytes=0-5000', 1000)).toEqual({ start: 0, end: 999, length: 1000 });
+    expect(parseSingleByteRange('bytes=-200', 1000)).toEqual({ start: 800, end: 999, length: 200 });
+    expect(parseSingleByteRange('bytes=-5000', 1000)).toEqual({ start: 0, end: 999, length: 1000 });
+    // Invalid / unsatisfiable ranges
+    expect(parseSingleByteRange('bytes=1000-', 1000)).toBeNull();
+    expect(parseSingleByteRange('bytes=500-400', 1000)).toBeNull();
+    expect(parseSingleByteRange('bytes=0-10, 20-30', 1000)).toBeNull();
+    expect(parseSingleByteRange('bytes=-0', 1000)).toBeNull();
+    expect(parseSingleByteRange('items=0-10', 1000)).toBeNull();
+    expect(parseSingleByteRange('bytes=0-10', 0)).toBeNull();
   });
 
   it('extracts only http(s) links and sanitizes filenames', () => {

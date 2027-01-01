@@ -44,25 +44,39 @@ export async function uploadChatAttachment(
     durationSec: opts?.durationSec ?? null,
   });
 
-  const putRes = await fetch(initRes.uploadUrl, {
-    method: 'PUT',
-    credentials: 'include',
-    headers: {
-      'Content-Type': initRes.mimeType,
-    },
-    body: file,
-  });
+  let putData: { attachmentId: string; sizeBytes: number; contentUrl: string };
+  if (initRes.uploadUrl.startsWith('/api/')) {
+    const res = await API.put<{
+      attachmentId: string;
+      sizeBytes: number;
+      contentUrl: string;
+    }>(initRes.uploadUrl.slice(4), file, {
+      headers: {
+        'Content-Type': initRes.mimeType,
+      },
+    });
+    putData = res.data;
+  } else {
+    const putRes = await fetch(initRes.uploadUrl, {
+      method: 'PUT',
+      credentials: 'include',
+      headers: {
+        'Content-Type': initRes.mimeType,
+      },
+      body: file,
+    });
 
-  if (!putRes.ok) {
-    const errBody = await putRes.json().catch(() => ({}));
-    throw new Error((errBody as { error?: string }).error || 'Upload failed');
+    if (!putRes.ok) {
+      const errBody = await putRes.json().catch(() => ({}));
+      throw new Error((errBody as { error?: string }).error || 'Upload failed');
+    }
+
+    putData = (await putRes.json()) as {
+      attachmentId: string;
+      sizeBytes: number;
+      contentUrl: string;
+    };
   }
-
-  const putData = (await putRes.json()) as {
-    attachmentId: string;
-    sizeBytes: number;
-    contentUrl: string;
-  };
 
   return {
     id: initRes.attachmentId,
@@ -73,6 +87,14 @@ export async function uploadChatAttachment(
     durationSec: opts?.durationSec ?? null,
     previewUrl: initRes.kind === 'image' ? URL.createObjectURL(file) : null,
   };
+}
+
+export async function deletePendingChatAttachment(attachmentId: string): Promise<void> {
+  try {
+    await API.delete(`/chat/attachments/${encodeURIComponent(attachmentId)}`);
+  } catch {
+    // Best-effort cleanup; orphan GC reclaims any missed rows
+  }
 }
 
 function inferMimeFromName(name: string): string {

@@ -289,8 +289,23 @@ export const QuoteService = {
     if (sharedOnlyIds) {
       query = query.in('id', sharedOnlyIds);
     } else if (!hasRoleAtLeast(actor.role, 'admin')) {
-      // Keep default Dashboard focused on owned/assigned quotes unless "Shared with me" is explicitly toggled
-      query = query.or(`created_by.eq.${actor.userId},assigned_to.eq.${actor.userId}`);
+      // Keep default Dashboard scoped to owned, assigned, and prior-assignee (quote_participants) quotes —
+      // excluding chat-only read shares unless "Shared with me" is explicitly toggled.
+      const adminDb = createAdminSupabase(env);
+      const { data: partRows } = await adminDb
+        .from('quote_participants')
+        .select('quote_id')
+        .eq('user_id', actor.userId);
+      const participantIds = ((partRows || []) as Array<{ quote_id: string }>)
+        .map((r) => r.quote_id)
+        .filter((id) => UUID_REGEX.test(id));
+      if (participantIds.length > 0) {
+        query = query.or(
+          `created_by.eq.${actor.userId},assigned_to.eq.${actor.userId},id.in.(${participantIds.join(',')})`
+        );
+      } else {
+        query = query.or(`created_by.eq.${actor.userId},assigned_to.eq.${actor.userId}`);
+      }
     }
 
     if (opts.status === 'draft' || opts.status === 'saved') {
@@ -429,15 +444,36 @@ export const QuoteService = {
 
       if (!partRow) {
         accessMode = 'chat_readonly';
-        const { data: shareRows } = await adminDb
-          .from('quote_read_shares')
-          .select('granted_by_name_snapshot')
-          .eq('quote_id', quoteId)
-          .is('revoked_at', null)
-          .order('created_at', { ascending: false })
-          .limit(1);
-        const firstShare = (shareRows || [])[0] as { granted_by_name_snapshot?: string } | undefined;
-        sharedByName = firstShare?.granted_by_name_snapshot ?? null;
+        // Scope sharedByName strictly to shares actually matching this viewer (direct user share or active group share)
+        const [{ data: activeRooms }, { data: candidateShares }] = await Promise.all([
+          adminDb
+            .from('chat_room_members')
+            .select('room_id')
+            .eq('user_id', actor.userId)
+            .is('left_at', null),
+          adminDb
+            .from('quote_read_shares')
+            .select('scope_type, grantee_user_id, room_id, granted_by_name_snapshot')
+            .eq('quote_id', quoteId)
+            .is('revoked_at', null)
+            .order('created_at', { ascending: false }),
+        ]);
+        const activeRoomSet = new Set(
+          ((activeRooms || []) as Array<{ room_id: string }>).map((r) => r.room_id)
+        );
+        const matchingShare = (
+          (candidateShares || []) as Array<{
+            scope_type?: string;
+            grantee_user_id?: string | null;
+            room_id?: string | null;
+            granted_by_name_snapshot?: string;
+          }>
+        ).find(
+          (s) =>
+            (s.scope_type === 'user' && s.grantee_user_id === actor.userId) ||
+            (s.scope_type === 'room' && typeof s.room_id === 'string' && activeRoomSet.has(s.room_id))
+        );
+        sharedByName = matchingShare?.granted_by_name_snapshot ?? null;
       }
     }
 

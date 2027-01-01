@@ -30,9 +30,11 @@ import {
   MAX_CHAT_AUDIO_BYTES,
   MAX_DAILY_CHAT_UPLOAD_BYTES,
   MAX_PENDING_CHAT_UPLOADS,
+  createByteLimitStream,
   extractFirstName,
   extractSafeLinks,
   normalizeChatMime,
+  parseSingleByteRange,
   sanitizeAttachmentFileName,
   verifyAttachmentMagicBytes,
 } from '../services/messaging/textUtils';
@@ -43,7 +45,11 @@ import {
 import { QuoteService } from '../services/quoteService';
 import { getActiveCatalog } from '../services/vaultService';
 import { renderQuotePdfBytes } from '../services/pdfService';
-import { emitGlobalActivity, emitPersonalNotification } from '../services/notificationService';
+import {
+  emitGlobalActivity,
+  emitPersonalNotificationsBatch,
+  type PersonalNotificationInput,
+} from '../services/notificationService';
 import { pushRealtimeEvent } from '../realtime/client';
 
 export const chatRoutes = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -105,7 +111,7 @@ async function requireActiveRoomMembership(
   if (!UUID_RE.test(roomId)) return null;
   const adminDb = createAdminSupabase(env);
   const [{ data: room }, { data: membership }] = await Promise.all([
-    adminDb.from('chat_rooms').select('*').eq('id', roomId).maybeSingle(),
+    adminDb.from('chat_rooms').select('*').eq('id', roomId).is('archived_at', null).maybeSingle(),
     adminDb
       .from('chat_room_members')
       .select('*')
@@ -129,6 +135,40 @@ async function getActiveRoomMemberIds(env: Env, roomId: string): Promise<string[
     .eq('room_id', roomId)
     .is('left_at', null);
   return ((data || []) as Array<{ user_id: string }>).map((r) => r.user_id);
+}
+
+async function getUserDailyChatUploadBytes(env: Env, userId: string): Promise<number> {
+  const adminDb = createAdminSupabase(env);
+  const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
+  // Count ALL uploads in the last 24h (including deleted rows) so deleting messages cannot reset quota
+  const { data } = await adminDb
+    .from('chat_attachments')
+    .select('size_bytes')
+    .eq('uploader_id', userId)
+    .gte('created_at', since24h);
+  return ((data || []) as Array<{ size_bytes: number }>).reduce(
+    (sum, r) => sum + Number(r.size_bytes || 0),
+    0
+  );
+}
+
+async function evictMemberFromRoomShares(env: Env, roomId: string, userId: string): Promise<void> {
+  const adminDb = createAdminSupabase(env);
+  const { data: activeShares } = await adminDb
+    .from('quote_read_shares')
+    .select('quote_id')
+    .eq('scope_type', 'room')
+    .eq('room_id', roomId)
+    .is('revoked_at', null);
+
+  const quoteIds = Array.from(
+    new Set(((activeShares || []) as Array<{ quote_id: string }>).map((s) => s.quote_id))
+  );
+  await Promise.all(
+    quoteIds.map((quoteId) =>
+      pushRealtimeEvent(env, { userIds: [userId] }, { type: 'quote_access_revoked', quoteId, roomId })
+    )
+  );
 }
 
 function mapAttachmentRow(row: Record<string, unknown>): ChatAttachmentDTO {
@@ -203,7 +243,6 @@ async function hydrateQuoteCardsForViewer(
     explicitShareMap.set(String(s.id), s);
   }
 
-  // Active memberships for room-scoped shares
   const shareRoomIds = Array.from(
     new Set(
       ((activeSharesRes.data || []) as Array<Record<string, unknown>>)
@@ -339,19 +378,23 @@ chatRoutes.get('/directory', async (c) => {
   }
 });
 
-// GET /api/chat/rooms — list all DM and group conversations for the current user
+// GET /api/chat/rooms — list all DM and group conversations using single-query unread RPC (zero N+1)
 chatRoutes.get('/rooms', async (c) => {
   const actor = c.get('actor')!;
   const adminDb = createAdminSupabase(c.env);
 
   try {
-    const [membershipsRes, directory] = await Promise.all([
+    const [membershipsRes, directory, unreadRes] = await Promise.all([
       adminDb
         .from('chat_room_members')
         .select('room_id, member_role, last_read_at, last_read_seq, muted_until, joined_at')
         .eq('user_id', actor.userId)
         .is('left_at', null),
       loadDirectory(c.env, actor.userId),
+      adminDb.rpc('get_chat_unread_counts', {
+        p_user_id: actor.userId,
+        p_exclude_muted: false,
+      }),
     ]);
 
     if (membershipsRes.error) throw membershipsRes.error;
@@ -362,11 +405,7 @@ chatRoutes.get('/rooms', async (c) => {
 
     const roomIds = myMemberships.map((m) => String(m.room_id));
     const [roomsRes, allMembersRes] = await Promise.all([
-      adminDb
-        .from('chat_rooms')
-        .select('*')
-        .in('id', roomIds)
-        .is('archived_at', null),
+      adminDb.from('chat_rooms').select('*').in('id', roomIds).is('archived_at', null),
       adminDb
         .from('chat_room_members')
         .select('room_id, user_id, member_role, joined_at')
@@ -389,27 +428,9 @@ chatRoutes.get('/rooms', async (c) => {
     }
 
     const unreadCounts = new Map<string, number>();
-    await Promise.all(
-      myMemberships.map(async (m) => {
-        const rid = String(m.room_id);
-        const room = roomMap.get(rid);
-        if (!room) return;
-        const lastSeq = Number(room.last_seq || 0);
-        const readSeq = Number(m.last_read_seq || 0);
-        if (lastSeq <= readSeq) {
-          unreadCounts.set(rid, 0);
-          return;
-        }
-        const { count } = await adminDb
-          .from('chat_messages')
-          .select('id', { count: 'exact', head: true })
-          .eq('room_id', rid)
-          .gt('seq', readSeq)
-          .neq('sender_id', actor.userId)
-          .is('deleted_at', null);
-        unreadCounts.set(rid, count ?? 0);
-      })
-    );
+    for (const row of (unreadRes.data || []) as Array<{ room_id: string; unread_count: number }>) {
+      unreadCounts.set(String(row.room_id), Number(row.unread_count || 0));
+    }
 
     const rooms = myMemberships
       .map((m) => {
@@ -553,17 +574,13 @@ chatRoutes.post('/groups', async (c) => {
     if (memErr) throw memErr;
 
     const allMemberIds = [actor.userId, ...validMemberIds];
-    await pushRealtimeEvent(
-      c.env,
-      { userIds: allMemberIds },
-      { type: 'chat_room_updated', roomId: room.id }
-    );
-
     const actorFirst = extractFirstName(actor.fullName, actor.email, actor.role);
     const waitUntil = getWaitUntil(c);
-    const notifyWork = Promise.all(
-      validMemberIds.map((uid) =>
-        emitPersonalNotification(c.env, {
+    const asyncWork = Promise.all([
+      pushRealtimeEvent(c.env, { userIds: allMemberIds }, { type: 'chat_room_updated', roomId: room.id }),
+      emitPersonalNotificationsBatch(
+        c.env,
+        validMemberIds.map((uid) => ({
           recipientUserId: uid,
           actorUserId: actor.userId,
           actorName: actorFirst,
@@ -574,11 +591,11 @@ chatRoutes.post('/groups', async (c) => {
           entityType: 'chat_room',
           entityId: room.id,
           countsTowardBadge: true,
-        })
-      )
-    );
-    if (waitUntil) waitUntil(notifyWork);
-    else await notifyWork;
+        }))
+      ),
+    ]);
+    if (waitUntil) waitUntil(asyncWork);
+    else await asyncWork;
 
     return c.json({ roomId: room.id }, 201);
   } catch (err) {
@@ -608,7 +625,7 @@ chatRoutes.get('/rooms/:roomId', async (c) => {
     loadDirectory(c.env, actor.userId),
     adminDb
       .from('quote_read_shares')
-      .select('id, quote_id, granted_by, granted_by_name_snapshot, created_at')
+      .select('id, quote_id, granted_by, granted_by_name_snapshot, created_at, quotes(quote_name, short_id)')
       .eq('room_id', roomId)
       .is('revoked_at', null)
       .order('created_at', { ascending: false }),
@@ -644,17 +661,22 @@ chatRoutes.get('/rooms/:roomId', async (c) => {
       lastSeq: Number(access.room.last_seq || 0),
     },
     members,
-    activeShares: (sharesRes.data || []).map((s) => ({
-      id: String(s.id),
-      quoteId: String(s.quote_id),
-      grantedBy: typeof s.granted_by === 'string' ? s.granted_by : null,
-      grantedByName: String(s.granted_by_name_snapshot || 'Teammate'),
-      createdAt: String(s.created_at),
-    })),
+    activeShares: ((sharesRes.data || []) as Array<Record<string, unknown>>).map((s) => {
+      const q = (s.quotes as Record<string, unknown> | null) || null;
+      return {
+        id: String(s.id),
+        quoteId: String(s.quote_id),
+        quoteName: typeof q?.quote_name === 'string' ? q.quote_name : null,
+        shortId: typeof q?.short_id === 'string' ? q.short_id : null,
+        grantedBy: typeof s.granted_by === 'string' ? s.granted_by : null,
+        grantedByName: String(s.granted_by_name_snapshot || 'Teammate'),
+        createdAt: String(s.created_at),
+      };
+    }),
   });
 });
 
-// PATCH /api/chat/rooms/:roomId — group rename, add/remove member, transfer ownership
+// PATCH /api/chat/rooms/:roomId — group rename, add/remove member (with cross-series share guard & eviction), atomic owner transfer
 chatRoutes.patch('/rooms/:roomId', async (c) => {
   const actor = c.get('actor')!;
   const roomId = c.req.param('roomId');
@@ -664,8 +686,8 @@ chatRoutes.patch('/rooms/:roomId', async (c) => {
     return c.json({ error: 'Direct messages cannot be modified like groups' }, 400);
   }
 
-  const isOwnerOrAdmin =
-    access.membership.member_role === 'owner' || hasRoleAtLeast(actor.role, 'admin');
+  const isAdmin = hasRoleAtLeast(actor.role, 'admin');
+  const isOwnerOrAdmin = access.membership.member_role === 'owner' || isAdmin;
   if (!isOwnerOrAdmin) {
     return c.json({ error: 'Only the group creator or an Admin can manage this group' }, 403);
   }
@@ -673,64 +695,109 @@ chatRoutes.patch('/rooms/:roomId', async (c) => {
   try {
     const parsed = ChatUpdateGroupSchema.parse(await c.req.json());
     const adminDb = createAdminSupabase(c.env);
-    const affectedUsers = new Set<string>(await getActiveRoomMemberIds(c.env, roomId));
+    const activeMemberIds = await getActiveRoomMemberIds(c.env, roomId);
+    const activeMemberSet = new Set(activeMemberIds);
+    const affectedUsers = new Set<string>(activeMemberIds);
 
     if (parsed.name) {
-      await adminDb
+      const { error } = await adminDb
         .from('chat_rooms')
         .update({ name: parsed.name.trim(), updated_at: new Date().toISOString() })
         .eq('id', roomId);
+      if (error) throw error;
     }
 
     if (parsed.addMemberIds && parsed.addMemberIds.length > 0) {
       const dir = await loadDirectory(c.env, actor.userId);
-      const validIds = parsed.addMemberIds.filter((uid) => dir.get(uid)?.isActive);
+      // Exclude already-active members so upserts can never demote the existing group owner
+      const validIds = Array.from(
+        new Set(parsed.addMemberIds.filter((uid) => !activeMemberSet.has(uid) && dir.get(uid)?.isActive))
+      );
+
       if (validIds.length > 0) {
+        // B3: Prevent regular-user group owners from adding restricted-series users into groups with active cross-series room quote shares
+        if (!isAdmin) {
+          const { data: roomShares } = await adminDb
+            .from('quote_read_shares')
+            .select('quote_id, quotes(series, series_list)')
+            .eq('scope_type', 'room')
+            .eq('room_id', roomId)
+            .is('revoked_at', null);
+
+          const requiredSeries = new Set<'Capri' | 'Amalfi'>();
+          for (const row of (roomShares || []) as Array<{ quotes?: { series?: string; series_list?: string[] } | null }>) {
+            const list = row.quotes?.series_list;
+            if (Array.isArray(list) && list.length > 0) {
+              for (const s of list) {
+                if (s === 'Capri' || s === 'Amalfi') requiredSeries.add(s);
+              }
+            } else if (row.quotes?.series === 'Capri' || row.quotes?.series === 'Amalfi') {
+              requiredSeries.add(row.quotes.series);
+            }
+          }
+
+          if (requiredSeries.size > 0) {
+            const blocked = validIds.filter((uid) => {
+              const u = dir.get(uid);
+              if (!u) return true;
+              if (u.role === 'sysadmin') return false;
+              return !Array.from(requiredSeries).every((s) => u.allowedSeries.includes(s));
+            });
+            if (blocked.length > 0) {
+              return c.json(
+                {
+                  error:
+                    'This group contains active quote shares for product series outside a selected teammate’s access. Ask an Admin to add them or revoke those shares first.',
+                  code: 'CROSS_SERIES_GROUP_ADD_REQUIRES_ADMIN',
+                },
+                403
+              );
+            }
+          }
+        }
+
+        const nowIso = new Date().toISOString();
+        const currentLastSeq = Number(access.room.last_seq || 0);
         const rows = validIds.map((uid) => ({
           room_id: roomId,
           user_id: uid,
           member_role: 'member',
           added_by: actor.userId,
+          joined_at: nowIso,
           left_at: null,
+          last_read_seq: currentLastSeq,
+          last_read_at: nowIso,
         }));
-        await adminDb
+        const { error } = await adminDb
           .from('chat_room_members')
           .upsert(rows, { onConflict: 'room_id,user_id' });
+        if (error) throw error;
         validIds.forEach((uid) => affectedUsers.add(uid));
       }
     }
 
     if (parsed.removeMemberId) {
-      await adminDb
+      const { error } = await adminDb
         .from('chat_room_members')
         .update({ left_at: new Date().toISOString(), member_role: 'member' })
         .eq('room_id', roomId)
         .eq('user_id', parsed.removeMemberId);
+      if (error) throw error;
       affectedUsers.add(parsed.removeMemberId);
       await adminDb.rpc('promote_group_owner_if_needed', { p_room_id: roomId });
+      // M6: Live-evict removed member from any open tabs showing room-shared quotes
+      await evictMemberFromRoomShares(c.env, roomId, parsed.removeMemberId);
     }
 
     if (parsed.transferOwnerId) {
-      const { data: targetMem } = await adminDb
-        .from('chat_room_members')
-        .select('user_id')
-        .eq('room_id', roomId)
-        .eq('user_id', parsed.transferOwnerId)
-        .is('left_at', null)
-        .maybeSingle();
-      if (!targetMem) {
+      const { data: ok, error } = await adminDb.rpc('transfer_chat_group_owner', {
+        p_room_id: roomId,
+        p_new_owner_id: parsed.transferOwnerId,
+      });
+      if (error) throw error;
+      if (!ok) {
         return c.json({ error: 'Selected user is not an active member of this group' }, 400);
       }
-      await adminDb
-        .from('chat_room_members')
-        .update({ member_role: 'member' })
-        .eq('room_id', roomId)
-        .eq('member_role', 'owner');
-      await adminDb
-        .from('chat_room_members')
-        .update({ member_role: 'owner' })
-        .eq('room_id', roomId)
-        .eq('user_id', parsed.transferOwnerId);
     }
 
     await pushRealtimeEvent(
@@ -744,11 +811,12 @@ chatRoutes.patch('/rooms/:roomId', async (c) => {
     if (err instanceof z.ZodError) {
       return c.json({ error: 'Invalid group update payload', issues: err.issues }, 400);
     }
+    logJson('error', { requestId: c.get('requestId'), event: 'chat_group_update_error', roomId, message: (err as Error).message });
     return c.json({ error: 'Failed to update group' }, 500);
   }
 });
 
-// POST /api/chat/rooms/:roomId/leave — leave group with deterministic ownership succession
+// POST /api/chat/rooms/:roomId/leave — leave group with deterministic ownership succession & live quote eviction
 chatRoutes.post('/rooms/:roomId/leave', async (c) => {
   const actor = c.get('actor')!;
   const roomId = c.req.param('roomId');
@@ -758,17 +826,24 @@ chatRoutes.post('/rooms/:roomId/leave', async (c) => {
     return c.json({ error: 'You cannot leave a 1-on-1 direct message' }, 400);
   }
 
-  const adminDb = createAdminSupabase(c.env);
-  const memberIds = await getActiveRoomMemberIds(c.env, roomId);
-  await adminDb
-    .from('chat_room_members')
-    .update({ left_at: new Date().toISOString(), member_role: 'member' })
-    .eq('room_id', roomId)
-    .eq('user_id', actor.userId);
+  try {
+    const adminDb = createAdminSupabase(c.env);
+    const memberIds = await getActiveRoomMemberIds(c.env, roomId);
+    const { error } = await adminDb
+      .from('chat_room_members')
+      .update({ left_at: new Date().toISOString(), member_role: 'member' })
+      .eq('room_id', roomId)
+      .eq('user_id', actor.userId);
+    if (error) throw error;
 
-  await adminDb.rpc('promote_group_owner_if_needed', { p_room_id: roomId });
-  await pushRealtimeEvent(c.env, { userIds: memberIds }, { type: 'chat_room_updated', roomId });
-  return c.json({ success: true });
+    await adminDb.rpc('promote_group_owner_if_needed', { p_room_id: roomId });
+    await evictMemberFromRoomShares(c.env, roomId, actor.userId);
+    await pushRealtimeEvent(c.env, { userIds: memberIds }, { type: 'chat_room_updated', roomId });
+    return c.json({ success: true });
+  } catch (err) {
+    logJson('error', { requestId: c.get('requestId'), event: 'chat_group_leave_error', roomId, message: (err as Error).message });
+    return c.json({ error: 'Failed to leave group' }, 500);
+  }
 });
 
 // PATCH /api/chat/rooms/:roomId/mute
@@ -781,11 +856,12 @@ chatRoutes.patch('/rooms/:roomId/mute', async (c) => {
   try {
     const { mutedUntil } = ChatMuteRoomSchema.parse(await c.req.json());
     const adminDb = createAdminSupabase(c.env);
-    await adminDb
+    const { error } = await adminDb
       .from('chat_room_members')
       .update({ muted_until: mutedUntil })
       .eq('room_id', roomId)
       .eq('user_id', actor.userId);
+    if (error) throw error;
     return c.json({ success: true, mutedUntil });
   } catch (err) {
     if (err instanceof z.ZodError) {
@@ -795,7 +871,7 @@ chatRoutes.patch('/rooms/:roomId/mute', async (c) => {
   }
 });
 
-// GET /api/chat/rooms/:roomId/messages — paginated messages + ?afterSeq= delta + ?q= FTS + live quote card hydration
+// GET /api/chat/rooms/:roomId/messages — paginated messages + ?beforeSeq= + ?afterSeq= + ?q= FTS + live quote cards
 chatRoutes.get('/rooms/:roomId/messages', async (c) => {
   const actor = c.get('actor')!;
   const roomId = c.req.param('roomId');
@@ -809,10 +885,7 @@ chatRoutes.get('/rooms/:roomId/messages', async (c) => {
   const adminDb = createAdminSupabase(c.env);
 
   try {
-    let query = adminDb
-      .from('chat_messages')
-      .select('*')
-      .eq('room_id', roomId);
+    let query = adminDb.from('chat_messages').select('*').eq('room_id', roomId);
 
     if (q) {
       query = query.is('deleted_at', null).textSearch('search_vector', q, {
@@ -858,13 +931,16 @@ chatRoutes.get('/rooms/:roomId/messages', async (c) => {
             .from('chat_attachments')
             .select('*')
             .in('message_id', msgIds)
+            .eq('room_id', roomId)
             .eq('status', 'attached')
             .order('created_at', { ascending: true })
         : Promise.resolve({ data: [] as Array<Record<string, unknown>> }),
+      // B1: Strictly scope reply hydration to room_id so cross-room IDOR is impossible
       replyIds.length > 0
         ? adminDb
             .from('chat_messages')
             .select('id, sender_id, sender_name_snapshot, body, deleted_at, has_media, quote_id')
+            .eq('room_id', roomId)
             .in('id', replyIds)
         : Promise.resolve({ data: [] as Array<Record<string, unknown>> }),
       loadDirectory(c.env, actor.userId),
@@ -895,7 +971,8 @@ chatRoutes.get('/rooms/:roomId/messages', async (c) => {
         (typeof m.sender_name_snapshot === 'string' && m.sender_name_snapshot.trim()
           ? m.sender_name_snapshot.trim()
           : 'Former User');
-      const senderFirstName = isDeactivated && !baseName.includes('(Deactivated)') ? `${baseName} (Deactivated)` : baseName;
+      const senderFirstName =
+        isDeactivated && !baseName.includes('(Deactivated)') ? `${baseName} (Deactivated)` : baseName;
 
       const replyRaw = typeof m.reply_to_id === 'string' ? replyMap.get(m.reply_to_id) : null;
       const deleted = Boolean(m.deleted_at);
@@ -1010,7 +1087,9 @@ chatRoutes.get('/rooms/:roomId/media', async (c) => {
   );
   const quotes = quoteMsgs
     .map((m) => {
-      const card = quoteCardsMap.get(`${String(m.quote_id)}:${typeof m.quote_share_id === 'string' ? m.quote_share_id : ''}`);
+      const card = quoteCardsMap.get(
+        `${String(m.quote_id)}:${typeof m.quote_share_id === 'string' ? m.quote_share_id : ''}`
+      );
       if (!card) return null;
       return {
         messageId: String(m.id),
@@ -1054,30 +1133,19 @@ chatRoutes.post('/attachments/init', async (c) => {
     }
 
     const adminDb = createAdminSupabase(c.env);
-    const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString();
-
-    const [{ count: pendingCount }, { data: recentRows }] = await Promise.all([
+    const [{ count: pendingCount }, used24h] = await Promise.all([
       adminDb
         .from('chat_attachments')
         .select('id', { count: 'exact', head: true })
         .eq('uploader_id', actor.userId)
-        .eq('status', 'pending'),
-      adminDb
-        .from('chat_attachments')
-        .select('size_bytes')
-        .eq('uploader_id', actor.userId)
-        .gte('created_at', since24h)
-        .neq('status', 'deleted'),
+        .in('status', ['pending', 'uploaded']),
+      getUserDailyChatUploadBytes(c.env, actor.userId),
     ]);
 
     if ((pendingCount ?? 0) >= MAX_PENDING_CHAT_UPLOADS) {
-      return c.json({ error: 'Too many pending uploads. Send or cancel existing files first.' }, 429);
+      return c.json({ error: 'Too many staged uploads. Send or remove existing files first.' }, 429);
     }
 
-    const used24h = ((recentRows || []) as Array<{ size_bytes: number }>).reduce(
-      (sum, r) => sum + Number(r.size_bytes || 0),
-      0
-    );
     if (used24h + parsed.sizeBytes > MAX_DAILY_CHAT_UPLOAD_BYTES) {
       return c.json({ error: 'Daily chat upload quota (100 MB / 24h) reached.' }, 429);
     }
@@ -1119,7 +1187,37 @@ chatRoutes.post('/attachments/init', async (c) => {
   }
 });
 
-// PUT /api/chat/attachments/:id/upload — streams bytes directly to R2 with exact size & magic-byte validation
+// DELETE /api/chat/attachments/:id — cancel a staged (pending/uploaded) attachment immediately (frees pending slot)
+chatRoutes.delete('/attachments/:id', async (c) => {
+  const actor = c.get('actor')!;
+  const id = c.req.param('id');
+  if (!UUID_RE.test(id)) return c.json({ error: 'Invalid attachment ID' }, 400);
+
+  const adminDb = createAdminSupabase(c.env);
+  const { data: att } = await adminDb
+    .from('chat_attachments')
+    .select('id, storage_key, status')
+    .eq('id', id)
+    .eq('uploader_id', actor.userId)
+    .in('status', ['pending', 'uploaded'])
+    .maybeSingle();
+
+  if (!att) return c.json({ error: 'Staged attachment not found' }, 404);
+
+  const { error } = await adminDb
+    .from('chat_attachments')
+    .update({ status: 'deleted' })
+    .eq('id', id)
+    .in('status', ['pending', 'uploaded']);
+  if (error) return c.json({ error: 'Failed to cancel attachment' }, 500);
+
+  if (c.env.CHAT_MEDIA_BUCKET && typeof att.storage_key === 'string') {
+    await c.env.CHAT_MEDIA_BUCKET.delete(att.storage_key).catch(() => {});
+  }
+  return c.json({ success: true });
+});
+
+// PUT /api/chat/attachments/:id/upload — byte-limited stream to R2 + 4 KiB magic-byte check + atomic pending->uploaded
 chatRoutes.put('/attachments/:id/upload', async (c) => {
   const actor = c.get('actor')!;
   const id = c.req.param('id');
@@ -1136,7 +1234,14 @@ chatRoutes.put('/attachments/:id/upload', async (c) => {
     .maybeSingle();
 
   if (!att) {
-    return c.json({ error: 'Pending attachment not found' }, 404);
+    return c.json({ error: 'Pending attachment not found or already uploaded' }, 404);
+  }
+
+  // Re-verify active room membership before accepting bytes
+  const access = await requireActiveRoomMembership(c.env, String(att.room_id), actor.userId);
+  if (!access) {
+    await adminDb.from('chat_attachments').update({ status: 'deleted' }).eq('id', id);
+    return c.json({ error: 'Conversation not found' }, 404);
   }
 
   const rule = CHAT_MIME_ALLOWLIST[String(att.mime_type)];
@@ -1144,6 +1249,7 @@ chatRoutes.put('/attachments/:id/upload', async (c) => {
 
   const contentLength = Number(c.req.header('content-length') || 0);
   if (contentLength > rule.maxBytes) {
+    await adminDb.from('chat_attachments').update({ status: 'deleted' }).eq('id', id);
     return c.json({ error: 'Uploaded file exceeds allowed size limit' }, 413);
   }
   if (!c.req.raw.body) {
@@ -1152,7 +1258,9 @@ chatRoutes.put('/attachments/:id/upload', async (c) => {
 
   const storageKey = String(att.storage_key);
   try {
-    const putObj = await c.env.CHAT_MEDIA_BUCKET.put(storageKey, c.req.raw.body, {
+    // Enforce hard byte cap on chunked streams too (closes Transfer-Encoding: chunked bypass)
+    const boundedStream = c.req.raw.body.pipeThrough(createByteLimitStream(rule.maxBytes));
+    const putObj = await c.env.CHAT_MEDIA_BUCKET.put(storageKey, boundedStream, {
       httpMetadata: {
         contentType: String(att.mime_type),
       },
@@ -1164,18 +1272,30 @@ chatRoutes.put('/attachments/:id/upload', async (c) => {
     });
 
     if (!putObj || putObj.size <= 0 || putObj.size > rule.maxBytes) {
-      await c.env.CHAT_MEDIA_BUCKET.delete(storageKey);
+      await c.env.CHAT_MEDIA_BUCKET.delete(storageKey).catch(() => {});
+      await adminDb.from('chat_attachments').update({ status: 'deleted' }).eq('id', id);
       return c.json({ error: 'Uploaded file failed size verification' }, 413);
     }
 
-    // Verify leading 32 magic bytes directly from R2 (zero full-file Worker RAM buffering)
+    // Re-check 24h quota against authoritative R2 byte size (blocks declared sizeBytes: 1 spoofing)
+    const declaredBytes = Number(att.size_bytes || 0);
+    const used24h = await getUserDailyChatUploadBytes(c.env, actor.userId);
+    const effective24h = used24h - declaredBytes + putObj.size;
+    if (effective24h > MAX_DAILY_CHAT_UPLOAD_BYTES) {
+      await c.env.CHAT_MEDIA_BUCKET.delete(storageKey).catch(() => {});
+      await adminDb.from('chat_attachments').update({ status: 'deleted', size_bytes: putObj.size }).eq('id', id);
+      return c.json({ error: 'Daily chat upload quota (100 MB / 24h) exceeded.' }, 429);
+    }
+
+    // Inspect up to 4 KiB directly from R2 for magic-byte / BOM-stripped text/CSV/JSON validation
+    const inspectLen = att.kind === 'file' ? 4096 : 64;
     const headChunk = await c.env.CHAT_MEDIA_BUCKET.get(storageKey, {
-      range: { offset: 0, length: 32 },
+      range: { offset: 0, length: inspectLen },
     });
     const headBuf = headChunk ? new Uint8Array(await headChunk.arrayBuffer()) : new Uint8Array();
     if (!verifyAttachmentMagicBytes(String(att.mime_type), headBuf)) {
-      await c.env.CHAT_MEDIA_BUCKET.delete(storageKey);
-      await adminDb.from('chat_attachments').update({ status: 'deleted' }).eq('id', id);
+      await c.env.CHAT_MEDIA_BUCKET.delete(storageKey).catch(() => {});
+      await adminDb.from('chat_attachments').update({ status: 'deleted', size_bytes: putObj.size }).eq('id', id);
       logJson('warn', {
         requestId: c.get('requestId'),
         event: 'chat_upload_magic_bytes_rejected',
@@ -1185,8 +1305,19 @@ chatRoutes.put('/attachments/:id/upload', async (c) => {
       return c.json({ error: 'File content does not match declared file type' }, 400);
     }
 
-    // Persist authoritative byte size from R2
-    await adminDb.from('chat_attachments').update({ size_bytes: putObj.size }).eq('id', id);
+    // Atomically mark 'uploaded' so repeat uploads fail and only verified blobs can be attached/read
+    const { data: transitioned, error: updErr } = await adminDb
+      .from('chat_attachments')
+      .update({ size_bytes: putObj.size, status: 'uploaded' })
+      .eq('id', id)
+      .eq('status', 'pending')
+      .select('id')
+      .maybeSingle();
+
+    if (updErr || !transitioned) {
+      await c.env.CHAT_MEDIA_BUCKET.delete(storageKey).catch(() => {});
+      return c.json({ error: 'Attachment upload state conflict' }, 409);
+    }
 
     logJson('info', {
       requestId: c.get('requestId'),
@@ -1206,6 +1337,10 @@ chatRoutes.put('/attachments/:id/upload', async (c) => {
     });
   } catch (err) {
     await c.env.CHAT_MEDIA_BUCKET.delete(storageKey).catch(() => {});
+    await adminDb.from('chat_attachments').update({ status: 'deleted' }).eq('id', id);
+    if ((err as Error).message === 'PAYLOAD_TOO_LARGE') {
+      return c.json({ error: 'Uploaded file exceeds allowed size limit' }, 413);
+    }
     logJson('error', {
       requestId: c.get('requestId'),
       event: 'chat_upload_error',
@@ -1216,7 +1351,7 @@ chatRoutes.put('/attachments/:id/upload', async (c) => {
   }
 });
 
-// GET /api/chat/attachments/:id/content — authorized R2 streaming with HTTP 206 Range + XSS headers
+// GET /api/chat/attachments/:id/content — authorized R2 streaming with explicit RFC 9110 Range + XSS headers + no-store
 chatRoutes.get('/attachments/:id/content', async (c) => {
   const actor = c.get('actor')!;
   const id = c.req.param('id');
@@ -1228,51 +1363,57 @@ chatRoutes.get('/attachments/:id/content', async (c) => {
     .from('chat_attachments')
     .select('*')
     .eq('id', id)
-    .neq('status', 'deleted')
+    .in('status', ['attached', 'uploaded'])
     .maybeSingle();
 
   if (!att) return c.json({ error: 'Attachment not found' }, 404);
+  if (att.status === 'uploaded' && att.uploader_id !== actor.userId) {
+    return c.json({ error: 'Attachment not found' }, 404);
+  }
 
   const access = await requireActiveRoomMembership(c.env, String(att.room_id), actor.userId);
   if (!access) return c.json({ error: 'Access forbidden' }, 403);
 
-  const rangeHeader = c.req.header('Range');
   const storageKey = String(att.storage_key);
-  const r2Obj = rangeHeader
-    ? await c.env.CHAT_MEDIA_BUCKET.get(storageKey, { range: c.req.raw.headers })
-    : await c.env.CHAT_MEDIA_BUCKET.get(storageKey);
-
-  if (!r2Obj) {
-    return c.json({ error: 'File object not found' }, 404);
-  }
-
+  const rangeHeader = c.req.header('Range');
   const downloadForced = c.req.query('download') === '1' || att.kind === 'file';
   const safeFileName = sanitizeAttachmentFileName(String(att.file_name || 'attachment')).replace(/"/g, '');
-  const headers = new Headers();
-  headers.set('Content-Type', String(att.mime_type || 'application/octet-stream'));
-  headers.set('Accept-Ranges', 'bytes');
-  headers.set('X-Content-Type-Options', 'nosniff');
-  headers.set('Content-Security-Policy', "default-src 'none'; sandbox");
-  headers.set('Cache-Control', 'private, max-age=300');
-  headers.set(
+
+  const baseHeaders = new Headers();
+  baseHeaders.set('Content-Type', String(att.mime_type || 'application/octet-stream'));
+  baseHeaders.set('Accept-Ranges', 'bytes');
+  baseHeaders.set('X-Content-Type-Options', 'nosniff');
+  baseHeaders.set('Content-Security-Policy', "default-src 'none'; sandbox");
+  baseHeaders.set('Cache-Control', 'private, no-store');
+  baseHeaders.set(
     'Content-Disposition',
     `${downloadForced ? 'attachment' : 'inline'}; filename="${safeFileName}"`
   );
 
-  if (rangeHeader && r2Obj.range && 'offset' in r2Obj.range) {
-    const start = r2Obj.range.offset ?? 0;
-    const len = r2Obj.range.length ?? r2Obj.size - start;
-    const end = Math.max(start, start + len - 1);
-    headers.set('Content-Range', `bytes ${start}-${end}/${r2Obj.size}`);
-    headers.set('Content-Length', String(len));
-    return new Response(r2Obj.body, { status: 206, headers });
+  if (rangeHeader) {
+    const head = await c.env.CHAT_MEDIA_BUCKET.head(storageKey);
+    if (!head) return c.json({ error: 'File object not found' }, 404);
+    const parsed = parseSingleByteRange(rangeHeader, head.size);
+    if (!parsed) {
+      baseHeaders.set('Content-Range', `bytes */${head.size}`);
+      return new Response(null, { status: 416, headers: baseHeaders });
+    }
+    const r2Obj = await c.env.CHAT_MEDIA_BUCKET.get(storageKey, {
+      range: { offset: parsed.start, length: parsed.length },
+    });
+    if (!r2Obj) return c.json({ error: 'File object not found' }, 404);
+    baseHeaders.set('Content-Range', `bytes ${parsed.start}-${parsed.end}/${head.size}`);
+    baseHeaders.set('Content-Length', String(parsed.length));
+    return new Response(r2Obj.body, { status: 206, headers: baseHeaders });
   }
 
-  headers.set('Content-Length', String(r2Obj.size));
-  return new Response(r2Obj.body, { status: 200, headers });
+  const r2Obj = await c.env.CHAT_MEDIA_BUCKET.get(storageKey);
+  if (!r2Obj) return c.json({ error: 'File object not found' }, 404);
+  baseHeaders.set('Content-Length', String(r2Obj.size));
+  return new Response(r2Obj.body, { status: 200, headers: baseHeaders });
 });
 
-// POST /api/chat/rooms/:roomId/messages — send message with attachments, @mentions, and quote share
+// POST /api/chat/rooms/:roomId/messages — send message with verified R2 attachments, @mentions, and quote share
 chatRoutes.post('/rooms/:roomId/messages', async (c) => {
   const actor = c.get('actor')!;
   const roomId = c.req.param('roomId');
@@ -1289,27 +1430,44 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
       new Set(parsed.mentionedUserIds.filter((uid) => uid !== actor.userId && roomMemberSet.has(uid)))
     );
 
-    // Verify all pending attachments exist in R2 before committing message
+    // B1: Strictly verify replyToId belongs to this room before inserting
+    let verifiedReplyToId: string | null = null;
+    if (parsed.replyToId) {
+      const { data: replyRow } = await adminDb
+        .from('chat_messages')
+        .select('id')
+        .eq('id', parsed.replyToId)
+        .eq('room_id', roomId)
+        .maybeSingle();
+      if (!replyRow) {
+        return c.json({ error: 'Referenced reply message does not belong to this conversation' }, 400);
+      }
+      verifiedReplyToId = String(replyRow.id);
+    }
+
+    // Verify all uploaded attachments exist in R2 in parallel before committing message
     if (attachmentIds.length > 0) {
       if (!c.env.CHAT_MEDIA_BUCKET) {
         return c.json({ error: 'Chat storage unavailable' }, 503);
       }
-      const { data: pendingRows } = await adminDb
+      const { data: uploadedRows } = await adminDb
         .from('chat_attachments')
         .select('id, storage_key')
         .in('id', attachmentIds)
         .eq('room_id', roomId)
         .eq('uploader_id', actor.userId)
-        .eq('status', 'pending');
+        .eq('status', 'uploaded');
 
-      if (!pendingRows || pendingRows.length !== attachmentIds.length) {
-        return c.json({ error: 'One or more attachments are invalid or already used' }, 400);
+      if (!uploadedRows || uploadedRows.length !== attachmentIds.length) {
+        return c.json({ error: 'One or more attachments are invalid, unverified, or already used' }, 400);
       }
-      for (const row of pendingRows as Array<{ id: string; storage_key: string }>) {
-        const head = await c.env.CHAT_MEDIA_BUCKET.head(row.storage_key);
-        if (!head) {
-          return c.json({ error: 'One or more files have not finished uploading yet' }, 400);
-        }
+      const heads = await Promise.all(
+        (uploadedRows as Array<{ id: string; storage_key: string }>).map((row) =>
+          c.env.CHAT_MEDIA_BUCKET!.head(row.storage_key)
+        )
+      );
+      if (heads.some((h) => !h)) {
+        return c.json({ error: 'One or more files have not finished uploading yet' }, 400);
       }
     }
 
@@ -1324,12 +1482,63 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
       if (!hydrated) {
         return c.json({ error: 'Quote not found or you do not have permission to share it' }, 404);
       }
-      sharedQuoteTitle = hydrated.quote.quoteName || hydrated.quote.customerName || `#${hydrated.quote.id.slice(0, 8)}`;
+      sharedQuoteTitle =
+        hydrated.quote.quoteName || hydrated.quote.customerName || `#${hydrated.quote.id.slice(0, 8)}`;
+
+      const isAdmin = hasRoleAtLeast(actor.role, 'admin');
+      const targetUserIds = roomMemberIds.filter((uid) => uid !== actor.userId);
+      const quoteSeries = Array.from(
+        new Set(
+          hydrated.options
+            .map((o) => o.config.activeSeries)
+            .filter((s): s is 'Capri' | 'Amalfi' => s === 'Capri' || s === 'Amalfi')
+        )
+      );
 
       if (qs.mode === 'pdf_snapshot') {
         if (!c.env.CHAT_MEDIA_BUCKET) {
           return c.json({ error: 'Chat storage unavailable for PDF snapshot' }, 503);
         }
+        // B3: Block read-only viewers from re-sharing revocable quotes as permanent PDFs
+        if (!hydrated.canEdit && !isAdmin) {
+          return c.json(
+            { error: 'Only the quote owner, assignee, or an Admin can attach a PDF snapshot of this quote.' },
+            403
+          );
+        }
+        // B3: Block regular users from leaking cross-series quotes via PDF snapshot
+        if (!isAdmin && quoteSeries.length > 0 && targetUserIds.length > 0) {
+          const dir = await loadDirectory(c.env, actor.userId);
+          const blockedRecipients = targetUserIds.filter((uid) => {
+            const u = dir.get(uid);
+            if (!u) return true;
+            if (u.role === 'sysadmin') return false;
+            return !quoteSeries.every((s) => u.allowedSeries.includes(s));
+          });
+          if (blockedRecipients.length > 0) {
+            return c.json(
+              {
+                error:
+                  'Sharing a quote PDF with teammates outside its product series requires an Admin or SysAdmin.',
+                code: 'CROSS_SERIES_PDF_REQUIRES_ADMIN',
+              },
+              403
+            );
+          }
+        }
+        // M8: Enforce PDF_RATE_LIMITER & 24h chat upload quota
+        if (c.env.PDF_RATE_LIMITER) {
+          const ok = (await c.env.PDF_RATE_LIMITER.limit({ key: `pdf:u:${actor.userId}` })).success;
+          if (!ok) {
+            c.header('Retry-After', '30');
+            return c.json({ error: 'Too many PDF requests. Please slow down.' }, 429);
+          }
+        }
+        const used24h = await getUserDailyChatUploadBytes(c.env, actor.userId);
+        if (used24h >= MAX_DAILY_CHAT_UPLOAD_BYTES) {
+          return c.json({ error: 'Daily chat upload quota (100 MB / 24h) reached.' }, 429);
+        }
+
         if (hydrated.options.length > PDF_CHUNK_THRESHOLD) {
           return c.json(
             {
@@ -1389,7 +1598,7 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
           customMetadata: { attachmentId: pdfAttId, roomId, uploaderId: actor.userId, quoteId: qs.quoteId },
         });
 
-        await adminDb.from('chat_attachments').insert({
+        const { error: pdfAttErr } = await adminDb.from('chat_attachments').insert({
           id: pdfAttId,
           room_id: roomId,
           uploader_id: actor.userId,
@@ -1398,14 +1607,17 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
           mime_type: 'application/pdf',
           kind: 'pdf',
           size_bytes: pdfBytes.byteLength,
-          status: 'pending',
+          status: 'uploaded',
         });
+        if (pdfAttErr) {
+          await c.env.CHAT_MEDIA_BUCKET.delete(storageKey).catch(() => {});
+          throw pdfAttErr;
+        }
         extraPdfAttachmentIds.push(pdfAttId);
       } else {
         // mode === 'live_card'
         linkedQuoteId = qs.quoteId;
         if (qs.grantReadAccess) {
-          const isAdmin = hasRoleAtLeast(actor.role, 'admin');
           const isOwnerOrAssignee =
             hydrated.quote.createdBy === actor.userId || hydrated.quote.assignedTo === actor.userId;
 
@@ -1416,16 +1628,6 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
             );
           }
 
-          // Least-privilege cross-series guard: regular user owners can only grant live access within matching allowed_series
-          const quoteSeries = Array.from(
-            new Set(
-              hydrated.options
-                .map((o) => o.config.activeSeries)
-                .filter((s): s is 'Capri' | 'Amalfi' => s === 'Capri' || s === 'Amalfi')
-            )
-          );
-
-          const targetUserIds = roomMemberIds.filter((uid) => uid !== actor.userId);
           if (!isAdmin && quoteSeries.length > 0 && targetUserIds.length > 0) {
             const dir = await loadDirectory(c.env, actor.userId);
             const blockedRecipients = targetUserIds.filter((uid) => {
@@ -1438,7 +1640,7 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
               return c.json(
                 {
                   error:
-                    'Cross-series live read access requires an Admin or SysAdmin. Attach a Static PDF Copy instead, or ask an Admin to share live access.',
+                    'Cross-series live read access requires an Admin or SysAdmin. Ask an Admin to share live access.',
                   code: 'CROSS_SERIES_GRANT_REQUIRES_ADMIN',
                 },
                 403
@@ -1450,60 +1652,61 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
           if (access.room.type === 'dm') {
             const recipientId = targetUserIds[0];
             if (recipientId) {
-              const { data: existingShare } = await adminDb
-                .from('quote_read_shares')
-                .select('id')
-                .eq('quote_id', qs.quoteId)
-                .eq('scope_type', 'user')
-                .eq('grantee_user_id', recipientId)
-                .is('revoked_at', null)
-                .maybeSingle();
-
-              if (existingShare?.id) {
-                linkedShareId = String(existingShare.id);
-              } else {
-                const { data: createdShare, error: shareErr } = await adminDb
-                  .from('quote_read_shares')
-                  .insert({
-                    quote_id: qs.quoteId,
-                    scope_type: 'user',
-                    grantee_user_id: recipientId,
-                    room_id: roomId,
-                    granted_by: actor.userId,
-                    granted_by_name_snapshot: actorFirst,
-                  })
-                  .select('id')
-                  .single();
-                if (shareErr) throw shareErr;
-                linkedShareId = String(createdShare.id);
-              }
-            }
-          } else {
-            // Group room share binds to live group membership
-            const { data: existingShare } = await adminDb
-              .from('quote_read_shares')
-              .select('id')
-              .eq('quote_id', qs.quoteId)
-              .eq('scope_type', 'room')
-              .eq('room_id', roomId)
-              .is('revoked_at', null)
-              .maybeSingle();
-
-            if (existingShare?.id) {
-              linkedShareId = String(existingShare.id);
-            } else {
               const { data: createdShare, error: shareErr } = await adminDb
                 .from('quote_read_shares')
                 .insert({
                   quote_id: qs.quoteId,
-                  scope_type: 'room',
+                  scope_type: 'user',
+                  grantee_user_id: recipientId,
                   room_id: roomId,
                   granted_by: actor.userId,
                   granted_by_name_snapshot: actorFirst,
                 })
                 .select('id')
-                .single();
-              if (shareErr) throw shareErr;
+                .maybeSingle();
+
+              if (shareErr?.code === '23505') {
+                const { data: existingShare } = await adminDb
+                  .from('quote_read_shares')
+                  .select('id')
+                  .eq('quote_id', qs.quoteId)
+                  .eq('scope_type', 'user')
+                  .eq('grantee_user_id', recipientId)
+                  .is('revoked_at', null)
+                  .maybeSingle();
+                linkedShareId = existingShare?.id ? String(existingShare.id) : null;
+              } else if (shareErr) {
+                throw shareErr;
+              } else if (createdShare?.id) {
+                linkedShareId = String(createdShare.id);
+              }
+            }
+          } else {
+            const { data: createdShare, error: shareErr } = await adminDb
+              .from('quote_read_shares')
+              .insert({
+                quote_id: qs.quoteId,
+                scope_type: 'room',
+                room_id: roomId,
+                granted_by: actor.userId,
+                granted_by_name_snapshot: actorFirst,
+              })
+              .select('id')
+              .maybeSingle();
+
+            if (shareErr?.code === '23505') {
+              const { data: existingShare } = await adminDb
+                .from('quote_read_shares')
+                .select('id')
+                .eq('quote_id', qs.quoteId)
+                .eq('scope_type', 'room')
+                .eq('room_id', roomId)
+                .is('revoked_at', null)
+                .maybeSingle();
+              linkedShareId = existingShare?.id ? String(existingShare.id) : null;
+            } else if (shareErr) {
+              throw shareErr;
+            } else if (createdShare?.id) {
               linkedShareId = String(createdShare.id);
             }
           }
@@ -1532,7 +1735,7 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
         sender_name_snapshot: senderFirstName,
         sender_role_snapshot: actor.role,
         body: parsed.body,
-        reply_to_id: parsed.replyToId ?? null,
+        reply_to_id: verifiedReplyToId,
         quote_id: linkedQuoteId,
         quote_share_id: linkedShareId,
         mentioned_user_ids: mentionedUserIds,
@@ -1544,11 +1747,21 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
 
     if (msgErr || !insertedMsg) throw msgErr || new Error('Failed to store chat message');
 
+    // B5: Atomic attachment claim preventing concurrent double-submit attachment steal
     if (allAttachIds.length > 0) {
-      await adminDb
+      const { data: claimed, error: claimErr } = await adminDb
         .from('chat_attachments')
         .update({ message_id: insertedMsg.id, status: 'attached' })
-        .in('id', allAttachIds);
+        .in('id', allAttachIds)
+        .eq('room_id', roomId)
+        .eq('uploader_id', actor.userId)
+        .eq('status', 'uploaded')
+        .select('id');
+
+      if (claimErr || !claimed || claimed.length !== allAttachIds.length) {
+        await adminDb.from('chat_messages').delete().eq('id', insertedMsg.id);
+        return c.json({ error: 'Attachments were already submitted. Please retry.' }, 409);
+      }
     }
 
     if (linkedShareId) {
@@ -1559,96 +1772,100 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
         .is('message_id', null);
     }
 
-    // Advance sender's own read cursor so sender never sees their own message as unread
+    // N1: Monotonic cursor advance so concurrent tabs never regress last_read_seq
     await adminDb
       .from('chat_room_members')
       .update({ last_read_seq: insertedMsg.seq, last_read_at: insertedMsg.created_at })
       .eq('room_id', roomId)
-      .eq('user_id', actor.userId);
+      .eq('user_id', actor.userId)
+      .lt('last_read_seq', Number(insertedMsg.seq || 0));
 
-    // Push realtime event & emit Personal notifications + Global activity (non-blocking)
+    // M1: Batched notifications (3 total subrequests regardless of group size)
     const recipients = roomMemberIds.filter((uid) => uid !== actor.userId);
     const mentionedSet = new Set(mentionedUserIds);
     const roomTitle =
-      access.room.type === 'group'
-        ? String(access.room.name || 'Group Chat')
-        : senderFirstName;
+      access.room.type === 'group' ? String(access.room.name || 'Group Chat') : senderFirstName;
     const snippet =
       parsed.body.trim().slice(0, 140) ||
       (linkedQuoteId ? `Shared quote: ${sharedQuoteTitle || 'Quote'}` : 'Sent an attachment');
 
-    const asyncWork = (async () => {
-      await pushRealtimeEvent(
-        c.env,
-        { userIds: roomMemberIds },
-        {
-          type: 'chat_message',
-          roomId,
-          messageId: String(insertedMsg.id),
-          seq: Number(insertedMsg.seq || 0),
-        }
-      );
-
-      for (const uid of recipients) {
-        if (mentionedSet.has(uid)) {
-          await emitPersonalNotification(c.env, {
-            recipientUserId: uid,
-            actorUserId: actor.userId,
-            actorName: senderFirstName,
-            category: 'mention',
-            title: `${senderFirstName} mentioned you in ${roomTitle}`,
-            body: snippet,
-            deepLink: `/chat/${roomId}?msg=${insertedMsg.id}`,
-            entityType: 'chat_message',
-            entityId: String(insertedMsg.id),
-            countsTowardBadge: true,
-          });
-        } else if (linkedShareId && linkedQuoteId) {
-          await emitPersonalNotification(c.env, {
-            recipientUserId: uid,
-            actorUserId: actor.userId,
-            actorName: senderFirstName,
-            category: 'quote_shared',
-            title: `${senderFirstName} shared a quote with you`,
-            body: sharedQuoteTitle || snippet,
-            deepLink: `/chat/${roomId}?msg=${insertedMsg.id}`,
-            entityType: 'quote',
-            entityId: linkedQuoteId,
-            countsTowardBadge: true,
-          });
-        } else {
-          // Regular DM/group message: stored for Personal Inbox feed & 30-min offline email digest,
-          // countsTowardBadge: false to avoid double-counting with the Team Chat sidebar unread badge
-          await emitPersonalNotification(c.env, {
-            recipientUserId: uid,
-            actorUserId: actor.userId,
-            actorName: senderFirstName,
-            category: 'dm',
-            title: access.room.type === 'group' ? `${senderFirstName} in ${roomTitle}` : `Message from ${senderFirstName}`,
-            body: snippet,
-            deepLink: `/chat/${roomId}?msg=${insertedMsg.id}`,
-            entityType: 'chat_room',
-            entityId: roomId,
-            coalesceKey: `chat_room:${roomId}`,
-            countsTowardBadge: false,
-            coalesceWindowSeconds: 600,
-          });
-        }
-      }
-
-      if (linkedShareId && linkedQuoteId) {
-        await emitGlobalActivity(c.env, {
-          audience: 'admin',
-          category: 'quote_shared',
+    const notificationBatch: PersonalNotificationInput[] = recipients.map((uid) => {
+      if (mentionedSet.has(uid)) {
+        return {
+          recipientUserId: uid,
           actorUserId: actor.userId,
           actorName: senderFirstName,
-          title: `${senderFirstName} granted read-only quote access`,
-          body: `${sharedQuoteTitle || 'Quote'} shared in ${access.room.type === 'group' ? `group "${roomTitle}"` : 'a direct message'}.`,
-          deepLink: `/calculator?quoteId=${linkedQuoteId}`,
+          category: 'mention',
+          title: `${senderFirstName} mentioned you in ${roomTitle}`,
+          body: snippet,
+          deepLink: `/chat/${roomId}?msg=${insertedMsg.id}`,
+          entityType: 'chat_message',
+          entityId: String(insertedMsg.id),
+          countsTowardBadge: true,
+        };
+      }
+      if (linkedShareId && linkedQuoteId) {
+        return {
+          recipientUserId: uid,
+          actorUserId: actor.userId,
+          actorName: senderFirstName,
+          category: 'quote_shared',
+          title: `${senderFirstName} shared a quote with you`,
+          body: sharedQuoteTitle || snippet,
+          deepLink: `/chat/${roomId}?msg=${insertedMsg.id}`,
           entityType: 'quote',
           entityId: linkedQuoteId,
-        });
+          countsTowardBadge: true,
+        };
       }
+      return {
+        recipientUserId: uid,
+        actorUserId: actor.userId,
+        actorName: senderFirstName,
+        category: 'dm',
+        title:
+          access.room.type === 'group'
+            ? `${senderFirstName} in ${roomTitle}`
+            : `Message from ${senderFirstName}`,
+        body: snippet,
+        deepLink: `/chat/${roomId}?msg=${insertedMsg.id}`,
+        entityType: 'chat_room',
+        entityId: roomId,
+        coalesceKey: `chat_room:${roomId}`,
+        countsTowardBadge: false,
+        coalesceWindowSeconds: 600,
+      };
+    });
+
+    const asyncWork = (async () => {
+      await Promise.all([
+        pushRealtimeEvent(
+          c.env,
+          { userIds: roomMemberIds },
+          {
+            type: 'chat_message',
+            roomId,
+            messageId: String(insertedMsg.id),
+            seq: Number(insertedMsg.seq || 0),
+          }
+        ),
+        emitPersonalNotificationsBatch(c.env, notificationBatch),
+        ...(linkedShareId && linkedQuoteId
+          ? [
+              emitGlobalActivity(c.env, {
+                audience: 'admin',
+                category: 'quote_shared',
+                actorUserId: actor.userId,
+                actorName: senderFirstName,
+                title: `${senderFirstName} granted read-only quote access`,
+                body: `${sharedQuoteTitle || 'Quote'} shared in ${access.room.type === 'group' ? `group "${roomTitle}"` : 'a direct message'}.`,
+                deepLink: `/calculator?quoteId=${linkedQuoteId}`,
+                entityType: 'quote',
+                entityId: linkedQuoteId,
+              }),
+            ]
+          : []),
+      ]);
     })();
 
     const waitUntil = getWaitUntil(c);
@@ -1666,11 +1883,11 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
       roomId,
       message: (err as Error).message,
     });
-    return c.json({ error: (err as Error).message || 'Failed to send message' }, 500);
+    return c.json({ error: 'Failed to send message' }, 500);
   }
 });
 
-// PATCH /api/chat/messages/:id — edit own message
+// PATCH /api/chat/messages/:id — edit own message (requires active room membership)
 chatRoutes.patch('/messages/:id', async (c) => {
   const actor = c.get('actor')!;
   const id = c.req.param('id');
@@ -1686,12 +1903,14 @@ chatRoutes.patch('/messages/:id', async (c) => {
       .maybeSingle();
 
     if (!msg || msg.deleted_at) return c.json({ error: 'Message not found' }, 404);
+    const access = await requireActiveRoomMembership(c.env, String(msg.room_id), actor.userId);
+    if (!access) return c.json({ error: 'Conversation not found' }, 404);
     if (msg.sender_id !== actor.userId) {
       return c.json({ error: 'You can only edit your own messages' }, 403);
     }
 
     const editedAt = new Date().toISOString();
-    await adminDb
+    const { error } = await adminDb
       .from('chat_messages')
       .update({
         body,
@@ -1699,6 +1918,7 @@ chatRoutes.patch('/messages/:id', async (c) => {
         edited_at: editedAt,
       })
       .eq('id', id);
+    if (error) throw error;
 
     const memberIds = await getActiveRoomMemberIds(c.env, String(msg.room_id));
     await pushRealtimeEvent(
@@ -1716,44 +1936,58 @@ chatRoutes.patch('/messages/:id', async (c) => {
   }
 });
 
-// DELETE /api/chat/messages/:id — soft-delete own message (or admin/sysadmin) & mark attachments deleted
+// DELETE /api/chat/messages/:id — soft-delete own message (or admin/sysadmin within membership & role hierarchy)
 chatRoutes.delete('/messages/:id', async (c) => {
   const actor = c.get('actor')!;
   const id = c.req.param('id');
   if (!UUID_RE.test(id)) return c.json({ error: 'Invalid message ID' }, 400);
 
-  const adminDb = createAdminSupabase(c.env);
-  const { data: msg } = await adminDb
-    .from('chat_messages')
-    .select('id, room_id, sender_id, deleted_at')
-    .eq('id', id)
-    .maybeSingle();
-
-  if (!msg || msg.deleted_at) return c.json({ error: 'Message not found' }, 404);
-  if (msg.sender_id !== actor.userId && !hasRoleAtLeast(actor.role, 'admin')) {
-    return c.json({ error: 'Not allowed to delete this message' }, 403);
-  }
-
-  const deletedAt = new Date().toISOString();
-  await Promise.all([
-    adminDb
+  try {
+    const adminDb = createAdminSupabase(c.env);
+    const { data: msg } = await adminDb
       .from('chat_messages')
-      .update({ deleted_at: deletedAt, body: '', extracted_links: [] })
-      .eq('id', id),
-    adminDb.from('chat_attachments').update({ status: 'deleted' }).eq('message_id', id),
-  ]);
+      .select('id, room_id, sender_id, sender_role_snapshot, deleted_at')
+      .eq('id', id)
+      .maybeSingle();
 
-  const memberIds = await getActiveRoomMemberIds(c.env, String(msg.room_id));
-  await pushRealtimeEvent(
-    c.env,
-    { userIds: memberIds },
-    { type: 'chat_message_updated', roomId: String(msg.room_id), messageId: id }
-  );
+    if (!msg || msg.deleted_at) return c.json({ error: 'Message not found' }, 404);
+    const access = await requireActiveRoomMembership(c.env, String(msg.room_id), actor.userId);
+    if (!access) return c.json({ error: 'Conversation not found' }, 404);
 
-  return c.json({ success: true, deletedAt });
+    const isOwn = msg.sender_id === actor.userId;
+    const senderRole = normalizeUserRole(msg.sender_role_snapshot);
+    const canAdminModerate =
+      hasRoleAtLeast(actor.role, 'admin') && (actor.role === 'sysadmin' || senderRole !== 'sysadmin');
+
+    if (!isOwn && !canAdminModerate) {
+      return c.json({ error: 'Not allowed to delete this message' }, 403);
+    }
+
+    const deletedAt = new Date().toISOString();
+    const [{ error: msgDelErr }, { error: attDelErr }] = await Promise.all([
+      adminDb
+        .from('chat_messages')
+        .update({ deleted_at: deletedAt, body: '', extracted_links: [] })
+        .eq('id', id),
+      adminDb.from('chat_attachments').update({ status: 'deleted' }).eq('message_id', id),
+    ]);
+    if (msgDelErr || attDelErr) throw msgDelErr || attDelErr;
+
+    const memberIds = await getActiveRoomMemberIds(c.env, String(msg.room_id));
+    await pushRealtimeEvent(
+      c.env,
+      { userIds: memberIds },
+      { type: 'chat_message_updated', roomId: String(msg.room_id), messageId: id }
+    );
+
+    return c.json({ success: true, deletedAt });
+  } catch (err) {
+    logJson('error', { requestId: c.get('requestId'), event: 'chat_delete_error', messageId: id, message: (err as Error).message });
+    return c.json({ error: 'Failed to delete message' }, 500);
+  }
 });
 
-// POST /api/chat/rooms/:roomId/read — advance member read cursor & bidirectionally clear room notifications
+// POST /api/chat/rooms/:roomId/read — monotonic read cursor advance & bidirectional Inbox clear
 chatRoutes.post('/rooms/:roomId/read', async (c) => {
   const actor = c.get('actor')!;
   const roomId = c.req.param('roomId');
@@ -1762,8 +1996,9 @@ chatRoutes.post('/rooms/:roomId/read', async (c) => {
 
   const raw = await c.req.json().catch(() => ({}));
   const parsed = ChatMarkReadSchema.safeParse(raw);
+  const currentReadSeq = Number(access.membership.last_read_seq || 0);
   const targetSeq = Math.max(
-    Number(access.membership.last_read_seq || 0),
+    currentReadSeq,
     parsed.success && parsed.data.lastReadSeq !== undefined
       ? Math.min(parsed.data.lastReadSeq, Number(access.room.last_seq || 0))
       : Number(access.room.last_seq || 0)
@@ -1772,11 +2007,14 @@ chatRoutes.post('/rooms/:roomId/read', async (c) => {
 
   const adminDb = createAdminSupabase(c.env);
   await Promise.all([
-    adminDb
-      .from('chat_room_members')
-      .update({ last_read_seq: targetSeq, last_read_at: nowIso })
-      .eq('room_id', roomId)
-      .eq('user_id', actor.userId),
+    targetSeq > currentReadSeq
+      ? adminDb
+          .from('chat_room_members')
+          .update({ last_read_seq: targetSeq, last_read_at: nowIso })
+          .eq('room_id', roomId)
+          .eq('user_id', actor.userId)
+          .lt('last_read_seq', targetSeq)
+      : Promise.resolve(),
     adminDb
       .from('user_notifications')
       .update({ read_at: nowIso })
@@ -1788,7 +2026,7 @@ chatRoutes.post('/rooms/:roomId/read', async (c) => {
   return c.json({ success: true, lastReadSeq: targetSeq });
 });
 
-// POST /api/chat/messages/:id/translate — on-demand 76-language translation (+ Whisper ASR for audio <= 5 MB)
+// POST /api/chat/messages/:id/translate — single-flight 76-language translation (+ Whisper ASR even on captioned audio)
 chatRoutes.post('/messages/:id/translate', async (c) => {
   const actor = c.get('actor')!;
   const id = c.req.param('id');
@@ -1807,11 +2045,11 @@ chatRoutes.post('/messages/:id/translate', async (c) => {
     const access = await requireActiveRoomMembership(c.env, String(msg.room_id), actor.userId);
     if (!access) return c.json({ error: 'Access forbidden' }, 403);
 
-    let textToTranslate = String(msg.body || '').trim();
+    const textToTranslate = String(msg.body || '').trim();
     let transcriptText = typeof msg.transcript_text === 'string' ? msg.transcript_text.trim() : '';
 
-    // If audio message has no transcript yet, run single-flight Whisper ASR from R2 (<= 5 MB cap)
-    if (!textToTranslate && !transcriptText) {
+    // M9: Run Whisper ASR whenever an audio attachment exists and has no transcript yet (even if captioned)
+    if (!transcriptText) {
       const { data: audioAtt } = await adminDb
         .from('chat_attachments')
         .select('id, storage_key, size_bytes, transcript_text, detected_lang')
@@ -1872,7 +2110,12 @@ chatRoutes.post('/messages/:id/translate', async (c) => {
       });
     }
 
-    const translated = await translateMessageText(c.env, combinedSource, targetLang);
+    const translated = await translateMessageText(
+      c.env,
+      combinedSource,
+      targetLang,
+      `${id}:${targetLang}:${sourceVersion}`
+    );
     await adminDb.from('chat_message_translations').upsert(
       {
         message_id: id,
@@ -1901,6 +2144,6 @@ chatRoutes.post('/messages/:id/translate', async (c) => {
       messageId: id,
       message: (err as Error).message,
     });
-    return c.json({ error: (err as Error).message || 'Translation failed' }, 500);
+    return c.json({ error: 'Translation failed. Please retry.' }, 500);
   }
 });

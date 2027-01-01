@@ -23,6 +23,7 @@ import { getFileTypeMeta } from '@/lib/fileTypeMeta';
 import { formatBytes } from '@/lib/supportUpload';
 import { FileTypeIcon } from '@/components/support/SupportFileCard';
 import { cn } from '@/lib/utils';
+import API from '@/services/api';
 
 export interface SupportPreviewableAttachment {
   id: string;
@@ -214,10 +215,21 @@ export function SupportAttachmentPreviewModal({
     let revokedUrl: string | null = null;
     const controller = new AbortController();
 
-    void fetch(sourceUrl, { signal: controller.signal })
-      .then(async (res) => {
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const buf = await res.arrayBuffer();
+    const loadBytes = async (): Promise<ArrayBuffer> => {
+      if (sourceUrl.startsWith('/api/')) {
+        const res = await API.get<ArrayBuffer>(sourceUrl.slice(4), {
+          responseType: 'arraybuffer',
+          signal: controller.signal,
+        });
+        return res.data;
+      }
+      const res = await fetch(sourceUrl, { signal: controller.signal });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.arrayBuffer();
+    };
+
+    void loadBytes()
+      .then((buf) => {
         if (controller.signal.aborted) return;
 
         const textPreview = isTextLike ? new TextDecoder('utf-8').decode(buf.slice(0, 200_000)) : null;
@@ -270,9 +282,15 @@ export function SupportAttachmentPreviewModal({
 
     setIsDownloading(true);
     try {
-      const res = await fetch(current.signedUrl);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const blob = await res.blob();
+      let blob: Blob;
+      if (current.signedUrl.startsWith('/api/')) {
+        const res = await API.get<Blob>(current.signedUrl.slice(4), { responseType: 'blob' });
+        blob = res.data;
+      } else {
+        const res = await fetch(current.signedUrl);
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        blob = await res.blob();
+      }
       const tempUrl = URL.createObjectURL(blob);
       triggerBlobDownload(tempUrl, current.fileName);
       window.setTimeout(() => URL.revokeObjectURL(tempUrl), 10_000);

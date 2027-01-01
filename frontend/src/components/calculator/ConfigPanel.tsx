@@ -9,7 +9,7 @@ import { SizeModal } from './SizeModal';
 import { Card } from '@/components/ui/card';
 import { Switch } from '@/components/ui/switch';
 import { Hammer, PaintRoller, ArrowLeft, ArrowRight, TriangleAlert, Lightbulb, Minus, Plus, FileText } from 'lucide-react';
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
 import { WindowCloseButton } from '@/components/ui/window-action-button';
@@ -17,11 +17,20 @@ import { WindowCloseButton } from '@/components/ui/window-action-button';
 const TILE_SELECTED = 'bg-primary/10 dark:bg-primary/15 border-primary text-foreground shadow-xs';
 const TILE_IDLE = 'bg-card border-border text-foreground hover:bg-accent/60 hover:border-primary/40';
 
-export default function ConfigPanel() {
+export default function ConfigPanel({ isReadOnly = false }: { isReadOnly?: boolean }) {
     const config = useQuoteStore();
     const { catalog } = useActiveCatalog();
     const [limitModalOpen, setLimitModalOpen] = useState(false);
     const [limitDetails, setLimitDetails] = useState({ type: '', range: '', val: 0 });
+    const projectTypeRef = useRef<HTMLDivElement>(null);
+    const contentRef = useRef<HTMLDivElement>(null);
+
+    useEffect(() => {
+        const ptEl = projectTypeRef.current as (HTMLDivElement & { inert?: boolean }) | null;
+        if (ptEl) ptEl.inert = isReadOnly;
+        const bodyEl = contentRef.current as (HTMLDivElement & { inert?: boolean }) | null;
+        if (bodyEl) bodyEl.inert = isReadOnly;
+    }, [isReadOnly]);
 
     const handleWidthBlur = () => {
         let minW = 48; let maxW = 98;
@@ -55,6 +64,7 @@ export default function ConfigPanel() {
     return (
         <div className="space-y-6 animate-in slide-in-from-left duration-300 text-foreground">
             {/* Project Type */}
+            <div ref={projectTypeRef} aria-disabled={isReadOnly} className={isReadOnly ? 'opacity-75 select-none' : undefined}>
             <Card className="p-4 sm:p-5 bg-muted/35 dark:bg-background/60 border border-border rounded-xl shadow-2xs">
                 <h2 className="text-base sm:text-lg font-bold mb-4 border-b border-border pb-2 text-primary flex items-center">
                     <Hammer className="mr-2 h-5 w-5" /> Project Type
@@ -78,8 +88,9 @@ export default function ConfigPanel() {
                     </button>
                 </div>
             </Card>
+            </div>
 
-            {/* Config Tabs (Available for both Renovation & New Construction) */}
+            {/* Config Tabs (Available for both Renovation & New Construction — interactive even in read-only mode) */}
             <div className="flex border-b border-border">
                 <button
                     type="button"
@@ -97,6 +108,7 @@ export default function ConfigPanel() {
                 </button>
             </div>
 
+            <div ref={contentRef} aria-disabled={isReadOnly} className={isReadOnly ? 'opacity-75 select-none' : undefined}>
             {/* Door Content */}
             {config.configSubTab === 'door' && (
                 <div className="space-y-6">
@@ -387,6 +399,7 @@ export default function ConfigPanel() {
                     </div>
                 );
             })()}
+            </div>
 
             <Dialog open={limitModalOpen} onOpenChange={setLimitModalOpen}>
                 <DialogContent className="p-0 bg-card border border-destructive/40 rounded-2xl shadow-2xl overflow-hidden flex flex-col w-[calc(100%-1.5rem)] max-w-[calc(100%-1.5rem)] sm:max-w-md gap-0 [&>button]:hidden text-foreground">

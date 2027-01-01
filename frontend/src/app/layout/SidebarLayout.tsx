@@ -2,12 +2,9 @@ import { SidebarProvider, SidebarTrigger, SidebarInset } from "@/components/ui/s
 import { AppSidebar } from "./Sidebar"
 import { Outlet } from "react-router-dom"
 import { WORKSPACE_BRAND } from "@/constants/brand"
-import { useRealtimeHub } from "@/hooks/useRealtimeHub"
 import { InboxBellPopover } from "@/components/messaging/InboxBellPopover"
 
 export default function SidebarLayout() {
-    useRealtimeHub()
-
     return (
         <SidebarProvider>
             <AppSidebar />

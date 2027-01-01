@@ -929,33 +929,36 @@ quoteRoutes.post('/:id/reassign', async (c) => {
     const { targetUserId } = ReassignQuoteSchema.parse(body);
     const result = await QuoteService.reassignQuote(c.env, actor, quoteId, targetUserId);
 
-    const waitUntil = getWaitUntil(c);
-    const actorName = extractFirstName(actor.fullName, actor.email, actor.role);
-    const reassignWork = (async () => {
-      await emitPersonalNotification(c.env, {
-        recipientUserId: targetUserId,
-        actorUserId: actor.userId,
-        actorName,
-        category: 'quote_assigned',
-        title: `${actorName} assigned a quote to you`,
-        body: `Quote #${quoteId.slice(0, 8).toUpperCase()} is now assigned to you.`,
-        deepLink: `/calculator?quoteId=${quoteId}`,
-        entityType: 'quote',
-        entityId: quoteId,
-      });
-      await emitGlobalActivity(c.env, {
-        audience: 'admin',
-        category: 'quote_assigned',
-        actorUserId: actor.userId,
-        actorName,
-        title: `${actorName} reassigned quote #${quoteId.slice(0, 8).toUpperCase()}`,
-        body: `Assigned to ${result.assignedToName || 'a teammate'}.`,
-        deepLink: `/calculator?quoteId=${quoteId}`,
-        entityType: 'quote',
-        entityId: quoteId,
-      });
-    })();
-    if (waitUntil) waitUntil(reassignWork);
+    if (result.changed) {
+      const waitUntil = getWaitUntil(c);
+      const actorName = extractFirstName(actor.fullName, actor.email, actor.role);
+      const reassignWork = (async () => {
+        await emitPersonalNotification(c.env, {
+          recipientUserId: targetUserId,
+          actorUserId: actor.userId,
+          actorName,
+          category: 'quote_assigned',
+          title: `${actorName} assigned a quote to you`,
+          body: `Quote #${quoteId.slice(0, 8).toUpperCase()} is now assigned to you.`,
+          deepLink: `/calculator?quoteId=${quoteId}`,
+          entityType: 'quote',
+          entityId: quoteId,
+        });
+        await emitGlobalActivity(c.env, {
+          audience: 'admin',
+          category: 'quote_assigned',
+          actorUserId: actor.userId,
+          actorName,
+          title: `${actorName} reassigned quote #${quoteId.slice(0, 8).toUpperCase()}`,
+          body: `Assigned to ${result.assignedToName || 'a teammate'}.`,
+          deepLink: `/calculator?quoteId=${quoteId}`,
+          entityType: 'quote',
+          entityId: quoteId,
+        });
+      })();
+      if (waitUntil) waitUntil(reassignWork);
+      else await reassignWork;
+    }
 
     return c.json({ success: true, ...result });
   } catch (err) {
@@ -1250,136 +1253,175 @@ quoteRoutes.post('/:id/leave', async (c) => {
   }
 });
 
-// GET /api/quotes/:id/shares — list active revocable read-only shares for Manage Shared Access
+// GET /api/quotes/:id/shares — lightweight owner/admin audit of active revocable read-only shares (works even during Vault outage)
 quoteRoutes.get('/:id/shares', async (c) => {
   const actor = c.get('actor')!;
   const quoteId = c.req.param('id');
-  const hydrated = await QuoteService.getQuoteHydrated(c.env, actor, quoteId);
-  if (!hydrated) return c.json({ error: 'Quote not found' }, 404);
-  if (!hydrated.canEdit) {
-    return c.json({ error: 'Only the quote owner, assignee, or an Admin can view shared access.' }, 403);
+  const UUID_RE = /^[0-9a-f-]{36}$/i;
+  if (!UUID_RE.test(quoteId)) return c.json({ error: 'Invalid quote ID' }, 400);
+
+  try {
+    const adminDb = createAdminSupabase(c.env);
+    const { data: qRow, error: qErr } = await adminDb
+      .from('quotes')
+      .select('id, created_by, assigned_to, user_id')
+      .eq('id', quoteId)
+      .maybeSingle();
+    if (qErr) throw qErr;
+    if (!qRow) return c.json({ error: 'Quote not found' }, 404);
+
+    const canManage =
+      hasRoleAtLeast(actor.role, 'admin') ||
+      qRow.created_by === actor.userId ||
+      qRow.assigned_to === actor.userId ||
+      qRow.user_id === actor.userId;
+    if (!canManage) {
+      return c.json({ error: 'Only the quote owner, assignee, or an Admin can view shared access.' }, 403);
+    }
+
+    const { data: rows, error } = await adminDb
+      .from('quote_read_shares')
+      .select('id, scope_type, grantee_user_id, room_id, granted_by, granted_by_name_snapshot, created_at')
+      .eq('quote_id', quoteId)
+      .is('revoked_at', null)
+      .order('created_at', { ascending: false });
+    if (error) throw error;
+
+    const shareList = (rows || []) as Array<Record<string, unknown>>;
+    const userIds = Array.from(
+      new Set(
+        shareList
+          .map((r) => (typeof r.grantee_user_id === 'string' ? r.grantee_user_id : null))
+          .filter((x): x is string => Boolean(x))
+      )
+    );
+    const roomIds = Array.from(
+      new Set(
+        shareList
+          .map((r) => (typeof r.room_id === 'string' ? r.room_id : null))
+          .filter((x): x is string => Boolean(x))
+      )
+    );
+
+    const [profilesRes, roomsRes] = await Promise.all([
+      userIds.length > 0
+        ? adminDb.from('profiles').select('id, full_name').in('id', userIds)
+        : Promise.resolve({ data: [] as Array<Record<string, unknown>> }),
+      roomIds.length > 0
+        ? adminDb.from('chat_rooms').select('id, name, type').in('id', roomIds)
+        : Promise.resolve({ data: [] as Array<Record<string, unknown>> }),
+    ]);
+
+    const nameMap = new Map<string, string>();
+    for (const p of (profilesRes.data || []) as Array<Record<string, unknown>>) {
+      nameMap.set(String(p.id), String(p.full_name || 'Teammate'));
+    }
+    const roomMap = new Map<string, string>();
+    for (const r of (roomsRes.data || []) as Array<Record<string, unknown>>) {
+      roomMap.set(String(r.id), r.type === 'group' ? String(r.name || 'Group Chat') : 'Direct Message');
+    }
+
+    const shares = shareList.map((s) => ({
+      id: String(s.id),
+      scopeType: String(s.scope_type) as 'user' | 'room',
+      granteeUserId: typeof s.grantee_user_id === 'string' ? s.grantee_user_id : null,
+      granteeLabel:
+        s.scope_type === 'user'
+          ? nameMap.get(String(s.grantee_user_id || '')) || 'Teammate'
+          : roomMap.get(String(s.room_id || '')) || 'Group Chat',
+      roomId: typeof s.room_id === 'string' ? s.room_id : null,
+      grantedByName: String(s.granted_by_name_snapshot || 'Teammate'),
+      createdAt: String(s.created_at),
+    }));
+
+    return c.json({ shares });
+  } catch (err) {
+    logJson('error', { requestId: c.get('requestId'), event: 'quote_shares_list_error', quoteId, message: (err as Error).message });
+    return c.json({ error: 'Failed to load quote shares' }, 500);
   }
-
-  const adminDb = createAdminSupabase(c.env);
-  const { data: rows, error } = await adminDb
-    .from('quote_read_shares')
-    .select('id, scope_type, grantee_user_id, room_id, granted_by, granted_by_name_snapshot, created_at')
-    .eq('quote_id', quoteId)
-    .is('revoked_at', null)
-    .order('created_at', { ascending: false });
-  if (error) return c.json({ error: 'Failed to load quote shares' }, 500);
-
-  const shareList = (rows || []) as Array<Record<string, unknown>>;
-  const userIds = Array.from(
-    new Set(
-      shareList
-        .map((r) => (typeof r.grantee_user_id === 'string' ? r.grantee_user_id : null))
-        .filter((x): x is string => Boolean(x))
-    )
-  );
-  const roomIds = Array.from(
-    new Set(
-      shareList
-        .map((r) => (typeof r.room_id === 'string' ? r.room_id : null))
-        .filter((x): x is string => Boolean(x))
-    )
-  );
-
-  const [profilesRes, roomsRes] = await Promise.all([
-    userIds.length > 0
-      ? adminDb.from('profiles').select('id, full_name').in('id', userIds)
-      : Promise.resolve({ data: [] as Array<Record<string, unknown>> }),
-    roomIds.length > 0
-      ? adminDb.from('chat_rooms').select('id, name, type').in('id', roomIds)
-      : Promise.resolve({ data: [] as Array<Record<string, unknown>> }),
-  ]);
-
-  const nameMap = new Map<string, string>();
-  for (const p of (profilesRes.data || []) as Array<Record<string, unknown>>) {
-    nameMap.set(String(p.id), String(p.full_name || 'Teammate'));
-  }
-  const roomMap = new Map<string, string>();
-  for (const r of (roomsRes.data || []) as Array<Record<string, unknown>>) {
-    roomMap.set(String(r.id), r.type === 'group' ? String(r.name || 'Group Chat') : 'Direct Message');
-  }
-
-  const shares = shareList.map((s) => ({
-    id: String(s.id),
-    scopeType: String(s.scope_type) as 'user' | 'room',
-    granteeUserId: typeof s.grantee_user_id === 'string' ? s.grantee_user_id : null,
-    granteeLabel:
-      s.scope_type === 'user'
-        ? nameMap.get(String(s.grantee_user_id || '')) || 'Teammate'
-        : roomMap.get(String(s.room_id || '')) || 'Group Chat',
-    roomId: typeof s.room_id === 'string' ? s.room_id : null,
-    grantedByName: String(s.granted_by_name_snapshot || 'Teammate'),
-    createdAt: String(s.created_at),
-  }));
-
-  return c.json({ shares });
 });
 
-// DELETE /api/quotes/:id/shares/:shareId — soft-revoke read-only share & evict open viewers live
+// DELETE /api/quotes/:id/shares/:shareId — lightweight soft-revoke & live WS viewer eviction (never blocked by Vault outages)
 quoteRoutes.delete('/:id/shares/:shareId', async (c) => {
   const actor = c.get('actor')!;
   const quoteId = c.req.param('id');
   const shareId = c.req.param('shareId');
-
-  const hydrated = await QuoteService.getQuoteHydrated(c.env, actor, quoteId);
-  if (!hydrated) return c.json({ error: 'Quote not found' }, 404);
-  if (!hydrated.canEdit && !hasRoleAtLeast(actor.role, 'admin')) {
-    return c.json({ error: 'Only the quote owner, assignee, or an Admin can revoke shared access.' }, 403);
+  const UUID_RE = /^[0-9a-f-]{36}$/i;
+  if (!UUID_RE.test(quoteId) || !UUID_RE.test(shareId)) {
+    return c.json({ error: 'Invalid quote or share ID' }, 400);
   }
 
-  const adminDb = createAdminSupabase(c.env);
-  const { data: shareRow } = await adminDb
-    .from('quote_read_shares')
-    .select('id, scope_type, grantee_user_id, room_id, revoked_at')
-    .eq('id', shareId)
-    .eq('quote_id', quoteId)
-    .maybeSingle();
+  try {
+    const adminDb = createAdminSupabase(c.env);
+    const { data: qRow, error: qErr } = await adminDb
+      .from('quotes')
+      .select('id, created_by, assigned_to, user_id')
+      .eq('id', quoteId)
+      .maybeSingle();
+    if (qErr) throw qErr;
+    if (!qRow) return c.json({ error: 'Quote not found' }, 404);
 
-  if (!shareRow || shareRow.revoked_at) {
-    return c.json({ error: 'Active share not found' }, 404);
+    const canManage =
+      hasRoleAtLeast(actor.role, 'admin') ||
+      qRow.created_by === actor.userId ||
+      qRow.assigned_to === actor.userId ||
+      qRow.user_id === actor.userId;
+    if (!canManage) {
+      return c.json({ error: 'Only the quote owner, assignee, or an Admin can revoke shared access.' }, 403);
+    }
+
+    const { data: shareRow } = await adminDb
+      .from('quote_read_shares')
+      .select('id, scope_type, grantee_user_id, room_id, revoked_at')
+      .eq('id', shareId)
+      .eq('quote_id', quoteId)
+      .maybeSingle();
+
+    if (!shareRow || shareRow.revoked_at) {
+      return c.json({ error: 'Active share not found' }, 404);
+    }
+
+    const revokedAt = new Date().toISOString();
+    const { error: revErr } = await adminDb
+      .from('quote_read_shares')
+      .update({ revoked_at: revokedAt, revoked_by: actor.userId })
+      .eq('id', shareId);
+    if (revErr) throw revErr;
+
+    let affectedUserIds: string[] = [];
+    if (shareRow.scope_type === 'user' && typeof shareRow.grantee_user_id === 'string') {
+      affectedUserIds = [shareRow.grantee_user_id];
+    } else if (shareRow.scope_type === 'room' && typeof shareRow.room_id === 'string') {
+      const { data: mems } = await adminDb
+        .from('chat_room_members')
+        .select('user_id')
+        .eq('room_id', shareRow.room_id)
+        .is('left_at', null);
+      affectedUserIds = ((mems || []) as Array<{ user_id: string }>).map((m) => m.user_id);
+    }
+
+    if (affectedUserIds.length > 0) {
+      await pushRealtimeEvent(
+        c.env,
+        { userIds: affectedUserIds },
+        { type: 'quote_access_revoked', quoteId, roomId: typeof shareRow.room_id === 'string' ? shareRow.room_id : undefined }
+      );
+    }
+
+    logJson('info', {
+      requestId: c.get('requestId'),
+      event: 'quote_read_share_revoked',
+      quoteId,
+      shareId,
+      actorUserId: actor.userId,
+      affectedCount: affectedUserIds.length,
+    });
+
+    return c.json({ success: true, revokedAt });
+  } catch (err) {
+    logJson('error', { requestId: c.get('requestId'), event: 'quote_share_revoke_error', quoteId, shareId, message: (err as Error).message });
+    return c.json({ error: 'Failed to revoke share' }, 500);
   }
-
-  const revokedAt = new Date().toISOString();
-  const { error: revErr } = await adminDb
-    .from('quote_read_shares')
-    .update({ revoked_at: revokedAt, revoked_by: actor.userId })
-    .eq('id', shareId);
-  if (revErr) return c.json({ error: 'Failed to revoke share' }, 500);
-
-  let affectedUserIds: string[] = [];
-  if (shareRow.scope_type === 'user' && typeof shareRow.grantee_user_id === 'string') {
-    affectedUserIds = [shareRow.grantee_user_id];
-  } else if (shareRow.scope_type === 'room' && typeof shareRow.room_id === 'string') {
-    const { data: mems } = await adminDb
-      .from('chat_room_members')
-      .select('user_id')
-      .eq('room_id', shareRow.room_id)
-      .is('left_at', null);
-    affectedUserIds = ((mems || []) as Array<{ user_id: string }>).map((m) => m.user_id);
-  }
-
-  if (affectedUserIds.length > 0) {
-    await pushRealtimeEvent(
-      c.env,
-      { userIds: affectedUserIds },
-      { type: 'quote_access_revoked', quoteId, roomId: typeof shareRow.room_id === 'string' ? shareRow.room_id : undefined }
-    );
-  }
-
-  logJson('info', {
-    requestId: c.get('requestId'),
-    event: 'quote_read_share_revoked',
-    quoteId,
-    shareId,
-    actorUserId: actor.userId,
-    affectedCount: affectedUserIds.length,
-  });
-
-  return c.json({ success: true, revokedAt });
 });
 
 // DELETE /api/quotes/:id — atomic fenced delete (enforces creator/admin permission + exclusive lock)

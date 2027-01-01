@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Bell, CheckCheck, ExternalLink, Inbox, Loader2, Settings } from 'lucide-react';
+import { Bell, CheckCheck, ExternalLink, Inbox, Loader2, RefreshCw, Settings } from 'lucide-react';
 import { Popover } from 'radix-ui';
 import API from '@/services/api';
 import { useNavigationBadges } from '@/hooks/useNavigationBadges';
@@ -34,7 +34,7 @@ export function InboxBellPopover() {
   const { inboxUnread } = useNavigationBadges();
   const [open, setOpen] = useState(false);
 
-  const { data, isLoading } = useQuery<{ items: InboxNotificationItem[]; unreadCount: number }>({
+  const { data, isLoading, isError, refetch } = useQuery<{ items: InboxNotificationItem[]; unreadCount: number }>({
     queryKey: ['inbox', 'personal', 'preview'],
     queryFn: async () => {
       const { data: res } = await API.get('/inbox/personal?limit=8');
@@ -65,13 +65,14 @@ export function InboxBellPopover() {
   });
 
   const items = data?.items ?? [];
+  const hasUnread = inboxUnread > 0 || items.some((i) => !i.readAt);
 
   return (
     <Popover.Root open={open} onOpenChange={setOpen}>
       <Popover.Trigger asChild>
         <button
           type="button"
-          onMouseEnter={() => prefetchRoute('/inbox')}
+          onMouseEnter={() => prefetchRoute('/inbox/personal')}
           aria-label={inboxUnread > 0 ? `Inbox, ${inboxUnread} unread notifications` : 'Inbox'}
           className="relative inline-flex h-9 w-9 items-center justify-center rounded-xl border border-border/70 bg-background/80 text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring cursor-pointer"
         >
@@ -101,7 +102,7 @@ export function InboxBellPopover() {
               )}
             </div>
             <div className="flex items-center gap-1">
-              {inboxUnread > 0 && (
+              {hasUnread && (
                 <Button
                   size="sm"
                   variant="ghost"
@@ -117,6 +118,7 @@ export function InboxBellPopover() {
                 size="icon-sm"
                 variant="ghost"
                 title="Notification Settings"
+                aria-label="Notification settings"
                 onClick={() => {
                   setOpen(false);
                   navigate('/profile/notifications');
@@ -133,6 +135,13 @@ export function InboxBellPopover() {
               <div className="flex items-center justify-center py-8 text-xs text-muted-foreground">
                 <Loader2 className="h-4 w-4 animate-spin mr-2" />
                 Loading notifications...
+              </div>
+            ) : isError ? (
+              <div className="py-8 px-4 text-center space-y-2">
+                <p className="text-xs text-destructive">Failed to load notifications.</p>
+                <Button size="xs" variant="outline" onClick={() => void refetch()}>
+                  <RefreshCw className="h-3 w-3 mr-1" /> Retry
+                </Button>
               </div>
             ) : items.length === 0 ? (
               <div className="py-8 px-4 text-center text-xs text-muted-foreground">

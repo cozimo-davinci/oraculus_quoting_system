@@ -55,84 +55,104 @@ function isInAppEnabledForCategory(prefs: NotificationPreferencesDTO, category: 
   }
 }
 
-export async function emitPersonalNotification(
+export interface PersonalNotificationInput {
+  recipientUserId: string;
+  actorUserId?: string | null;
+  actorName?: string | null;
+  category: NotificationCategory;
+  title: string;
+  body: string;
+  deepLink?: string | null;
+  entityType?: string | null;
+  entityId?: string | null;
+  coalesceKey?: string | null;
+  countsTowardBadge?: boolean;
+  coalesceWindowSeconds?: number;
+}
+
+/**
+ * Batched personal notification emitter (3 total subrequests regardless of group size:
+ * 1 preference query + 1 batch SQL RPC + 1 batched Durable Object push).
+ */
+export async function emitPersonalNotificationsBatch(
   env: Env,
-  input: {
-    recipientUserId: string;
-    actorUserId?: string | null;
-    actorName?: string | null;
-    category: NotificationCategory;
-    title: string;
-    body: string;
-    deepLink?: string | null;
-    entityType?: string | null;
-    entityId?: string | null;
-    coalesceKey?: string | null;
-    countsTowardBadge?: boolean;
-    coalesceWindowSeconds?: number;
-  }
-): Promise<string | null> {
-  // Never self-notify
-  if (input.actorUserId && input.actorUserId === input.recipientUserId) {
-    return null;
-  }
+  inputs: PersonalNotificationInput[]
+): Promise<number> {
+  const candidates = inputs.filter(
+    (item) => item.recipientUserId && (!item.actorUserId || item.actorUserId !== item.recipientUserId)
+  );
+  if (candidates.length === 0) return 0;
 
   try {
     const adminDb = createAdminSupabase(env);
-    const { data: prefRow } = await adminDb
+    const recipientIds = Array.from(new Set(candidates.map((c) => c.recipientUserId)));
+
+    const { data: prefRows } = await adminDb
       .from('user_notification_preferences')
       .select('*')
-      .eq('user_id', input.recipientUserId)
-      .maybeSingle();
+      .in('user_id', recipientIds);
 
-    const prefs = mapPrefsRow(prefRow as Record<string, unknown> | null);
-    if (!isInAppEnabledForCategory(prefs, input.category)) {
-      return null;
+    const prefMap = new Map<string, NotificationPreferencesDTO>();
+    for (const row of (prefRows || []) as Array<Record<string, unknown>>) {
+      prefMap.set(String(row.user_id), mapPrefsRow(row));
     }
 
-    const { data: notifId, error } = await adminDb.rpc('upsert_coalesced_notification', {
-      p_recipient_user_id: input.recipientUserId,
-      p_actor_user_id: input.actorUserId ?? null,
-      p_actor_name: input.actorName ?? null,
-      p_category: input.category,
-      p_title: input.title.slice(0, 180),
-      p_body: (input.body || '').slice(0, 400),
-      p_deep_link: input.deepLink ?? null,
-      p_entity_type: input.entityType ?? null,
-      p_entity_id: input.entityId ?? null,
-      p_coalesce_key: input.coalesceKey ?? null,
-      p_counts_toward_badge: input.countsTowardBadge !== false,
-      p_coalesce_window_seconds: input.coalesceWindowSeconds ?? 600,
+    const allowed = candidates.filter((item) => {
+      const prefs = prefMap.get(item.recipientUserId) ?? DEFAULT_NOTIFICATION_PREFERENCES;
+      return isInAppEnabledForCategory(prefs, item.category);
+    });
+    if (allowed.length === 0) return 0;
+
+    const payload = allowed.map((item) => ({
+      recipientUserId: item.recipientUserId,
+      actorUserId: item.actorUserId ?? null,
+      actorName: item.actorName ?? null,
+      category: item.category,
+      title: item.title.slice(0, 180),
+      body: (item.body || '').slice(0, 400),
+      deepLink: item.deepLink ?? null,
+      entityType: item.entityType ?? null,
+      entityId: item.entityId ?? null,
+      coalesceKey: item.coalesceKey ?? null,
+      countsTowardBadge: item.countsTowardBadge !== false,
+      coalesceWindowSeconds: item.coalesceWindowSeconds ?? 600,
+    }));
+
+    const { error } = await adminDb.rpc('upsert_coalesced_notifications_batch', {
+      p_items: payload,
     });
     if (error) {
       logJson('warn', {
         requestId: 'notif',
-        event: 'notification_emit_error',
-        recipientUserId: input.recipientUserId,
-        category: input.category,
+        event: 'notification_batch_emit_error',
+        count: payload.length,
         message: error.message,
       });
-      return null;
+      return 0;
     }
 
     await pushRealtimeEvent(
       env,
-      { userIds: [input.recipientUserId] },
-      {
-        type: 'notification_new',
-        entityId: input.entityId ?? undefined,
-      } as never
+      { userIds: Array.from(new Set(allowed.map((a) => a.recipientUserId))) },
+      { type: 'notification_new' }
     );
-
-    return typeof notifId === 'string' ? notifId : null;
+    return allowed.length;
   } catch (err) {
     logJson('warn', {
       requestId: 'notif',
-      event: 'notification_emit_exception',
+      event: 'notification_batch_emit_exception',
       message: (err as Error).message,
     });
-    return null;
+    return 0;
   }
+}
+
+export async function emitPersonalNotification(
+  env: Env,
+  input: PersonalNotificationInput
+): Promise<string | null> {
+  const count = await emitPersonalNotificationsBatch(env, [input]);
+  return count > 0 ? 'ok' : null;
 }
 
 export async function emitGlobalActivity(
@@ -173,7 +193,12 @@ export async function emitGlobalActivity(
       });
       return;
     }
-    await pushRealtimeEvent(env, { broadcastAll: true }, { type: 'activity_new' });
+    // Scope WS push strictly to admins when audience === 'admin' (prevents waking non-admin tabs)
+    await pushRealtimeEvent(
+      env,
+      { broadcastAll: true, ...(input.audience === 'admin' ? { minRole: 'admin' as const } : {}) },
+      { type: 'activity_new' }
+    );
   } catch (err) {
     logJson('warn', {
       requestId: 'activity',
@@ -203,11 +228,12 @@ export async function touchUserActivePresence(env: Env, userId: string): Promise
 /**
  * Scheduled 5-minute outbox processor.
  * Claims users inactive >= 30 minutes with unread email-eligible alerts (strictly 1 digest per offline stretch).
- * Runs in shadow mode (`skipped_provider_disabled`) until `EMAIL_OUTBOX_LIVE === 'true'` and a live provider is wired.
+ * Runs in shadow mode (`skipped_provider_disabled`) until an external email delivery adapter is wired.
  */
 export async function processOfflineEmailDigests(env: Env, cron: string): Promise<{ claimed: number; providerLive: boolean }> {
   const requestId = `outbox-${crypto.randomUUID().slice(0, 8)}`;
-  const providerLive = env.EMAIL_OUTBOX_LIVE === 'true';
+  // Keep providerLive false until a concrete delivery adapter (e.g. Resend / Cloudflare Email) is configured
+  const providerLive = false;
 
   if (!env.SUPABASE_URL || !env.SUPABASE_SECRET_KEY) {
     return { claimed: 0, providerLive };
@@ -233,7 +259,7 @@ export async function processOfflineEmailDigests(env: Env, cron: string): Promis
     if (rows.length > 0) {
       logJson('info', {
         requestId,
-        event: providerLive ? 'email_outbox_claimed' : 'email_outbox_shadow_recorded',
+        event: 'email_outbox_shadow_recorded',
         cron,
         count: rows.length,
         providerLive,

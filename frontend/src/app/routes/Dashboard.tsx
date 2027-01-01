@@ -43,6 +43,7 @@ import {
     ArrowDown,
     ExternalLink,
     Info,
+    Share2,
 } from 'lucide-react';
 import { useNavigate } from 'react-router-dom';
 import { Expandable, ExpandableContent, ExpandableTrigger } from '@/components/ui/expandable';
@@ -53,6 +54,7 @@ import { DeleteQuoteDrawer } from '@/components/util-component/delete-quote-draw
 import { QuoteNameEditSheet } from '@/components/util-component/quote-name-edit-sheet';
 import { NewQuoteScreen } from '@/components/calculator/NewQuoteScreen';
 import { ReassignQuoteModal, formatUserLabel } from '@/components/calculator/ReassignQuoteModal';
+import { ManageQuoteSharesDialog } from '@/components/messaging/ManageQuoteSharesDialog';
 import { QuotePreviewSummary } from '@/components/dashboard/QuotePreviewSummary';
 import { toast } from 'sonner';
 
@@ -124,6 +126,7 @@ export default function Dashboard() {
     const [editingQuote, setEditingQuote] = useState<Quote | null>(null);
     const [deleteTargetQuote, setDeleteTargetQuote] = useState<Quote | null>(null);
     const [reassignTargetQuote, setReassignTargetQuote] = useState<Quote | null>(null);
+    const [manageSharesTargetQuote, setManageSharesTargetQuote] = useState<Quote | null>(null);
     const [previewTargetQuote, setPreviewTargetQuote] = useState<Quote | null>(null);
 
     const [viewMode, setViewMode] = useState<ViewMode>(() => {
@@ -368,37 +371,14 @@ export default function Dashboard() {
         );
     }
 
-    if (
+    const isInitialEmptyWorkspace =
         !isLoading &&
         !quotesQuery.isError &&
         quotes.length === 0 &&
         activeFilterCount === 0 &&
         !searchTerm.trim() &&
         !debouncedSearch.trim() &&
-        currentPage === 1
-    ) {
-        return (
-            <div className="h-[78vh] flex items-center justify-center">
-                <Empty className="bg-card border border-dashed border-border rounded-2xl p-10 shadow-xs">
-                    <EmptyMedia className="text-primary opacity-70">
-                        <FileText className="size-12" />
-                    </EmptyMedia>
-                    <EmptyTitle className="text-foreground mt-4">No quotes yet</EmptyTitle>
-                    <EmptyDescription className="text-muted-foreground max-w-sm mx-auto mb-6">
-                        Start a new quote to configure Capri or Amalfi doors and export customer-ready PDFs.
-                    </EmptyDescription>
-                    <NewQuoteScreen
-                        layoutId="dashboard-empty-new-quote"
-                        trigger={
-                            <div className="inline-flex items-center justify-center rounded-lg px-5 py-2.5 text-sm font-semibold bg-primary text-primary-foreground hover:bg-primary/90 cursor-pointer transition-all shadow-xs">
-                                <Plus className="mr-2 h-4 w-4" /> Create First Quote
-                            </div>
-                        }
-                    />
-                </Empty>
-            </div>
-        );
-    }
+        currentPage === 1;
 
     return (
         <div className="space-y-4">
@@ -591,9 +571,36 @@ export default function Dashboard() {
             </div>
 
             {filteredQuotes.length === 0 ? (
-                <div className="rounded-2xl border border-border bg-card p-12 text-center text-muted-foreground">
-                    No quotes match your current filters.
-                </div>
+                isInitialEmptyWorkspace ? (
+                    <div className="py-10 flex items-center justify-center">
+                        <Empty className="bg-card border border-dashed border-border rounded-2xl p-10 shadow-xs max-w-md w-full">
+                            <EmptyMedia className="text-primary opacity-70">
+                                <FileText className="size-12" />
+                            </EmptyMedia>
+                            <EmptyTitle className="text-foreground mt-4">No quotes yet</EmptyTitle>
+                            <EmptyDescription className="text-muted-foreground max-w-sm mx-auto mb-6">
+                                Start a new quote to configure Capri or Amalfi doors, or toggle &ldquo;Shared with me&rdquo; above to view quotes teammates shared with you.
+                            </EmptyDescription>
+                            <NewQuoteScreen
+                                layoutId="dashboard-empty-new-quote"
+                                trigger={
+                                    <div className="inline-flex items-center justify-center rounded-lg px-5 py-2.5 text-sm font-semibold bg-primary text-primary-foreground hover:bg-primary/90 cursor-pointer transition-all shadow-xs">
+                                        <Plus className="mr-2 h-4 w-4" /> Create First Quote
+                                    </div>
+                                }
+                            />
+                        </Empty>
+                    </div>
+                ) : (
+                    <div className="rounded-2xl border border-border bg-card p-12 text-center space-y-3">
+                        <p className="text-muted-foreground">No quotes match your current filters.</p>
+                        {(activeFilterCount > 0 || searchTerm.trim() || hasCustomSort) && (
+                            <Button variant="outline" size="sm" onClick={resetAllFilters}>
+                                Reset filters
+                            </Button>
+                        )}
+                    </div>
+                )
             ) : viewMode === 'list' ? (
                 /* Compact List View */
                 <div className="rounded-2xl border border-border bg-card overflow-hidden shadow-xs">
@@ -806,15 +813,15 @@ export default function Dashboard() {
                                                             >
                                                                 <Eye className="w-3.5 h-3.5 text-muted-foreground" /> View PDF
                                                             </DropdownMenu.Item>
-                                                            <DropdownMenu.Item
-                                                                disabled={duplicatingId === quote.id}
-                                                                onSelect={() => void handleDuplicate(quote)}
-                                                                className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent data-[disabled]:opacity-40"
-                                                            >
-                                                                <Copy className="w-3.5 h-3.5 text-muted-foreground" /> Duplicate
-                                                            </DropdownMenu.Item>
                                                             {canEdit && (
                                                                 <>
+                                                                    <DropdownMenu.Item
+                                                                        disabled={duplicatingId === quote.id}
+                                                                        onSelect={() => void handleDuplicate(quote)}
+                                                                        className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent data-[disabled]:opacity-40"
+                                                                    >
+                                                                        <Copy className="w-3.5 h-3.5 text-muted-foreground" /> Duplicate
+                                                                    </DropdownMenu.Item>
                                                                     <DropdownMenu.Item
                                                                         onSelect={() => setEditingQuote(quote)}
                                                                         className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent"
@@ -826,6 +833,12 @@ export default function Dashboard() {
                                                                         className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent"
                                                                     >
                                                                         <UserCheck className="w-3.5 h-3.5 text-primary" /> Reassign
+                                                                    </DropdownMenu.Item>
+                                                                    <DropdownMenu.Item
+                                                                        onSelect={() => setManageSharesTargetQuote(quote)}
+                                                                        className="flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent"
+                                                                    >
+                                                                        <Share2 className="w-3.5 h-3.5 text-primary" /> Manage Shared Access
                                                                     </DropdownMenu.Item>
                                                                 </>
                                                             )}
@@ -994,25 +1007,37 @@ export default function Dashboard() {
                                                             >
                                                                 <UserCheck className="w-3.5 h-3.5" />
                                                             </Button>
+                                                            <Button
+                                                                size="sm"
+                                                                variant="outline"
+                                                                onClick={(e) => {
+                                                                    e.stopPropagation();
+                                                                    setManageSharesTargetQuote(quote);
+                                                                }}
+                                                                title="Manage shared access"
+                                                                aria-label="Manage shared access"
+                                                            >
+                                                                <Share2 className="w-3.5 h-3.5" />
+                                                            </Button>
+                                                            <Button
+                                                                size="sm"
+                                                                variant="outline"
+                                                                disabled={duplicatingId === quote.id}
+                                                                onClick={(e) => {
+                                                                    e.stopPropagation();
+                                                                    void handleDuplicate(quote);
+                                                                }}
+                                                                title="Duplicate quote"
+                                                                aria-label="Duplicate quote"
+                                                            >
+                                                                {duplicatingId === quote.id ? (
+                                                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                                                ) : (
+                                                                    <Copy className="w-3.5 h-3.5" />
+                                                                )}
+                                                            </Button>
                                                         </>
                                                     )}
-                                                    <Button
-                                                        size="sm"
-                                                        variant="outline"
-                                                        disabled={duplicatingId === quote.id}
-                                                        onClick={(e) => {
-                                                            e.stopPropagation();
-                                                            void handleDuplicate(quote);
-                                                        }}
-                                                        title="Duplicate quote"
-                                                        aria-label="Duplicate quote"
-                                                    >
-                                                        {duplicatingId === quote.id ? (
-                                                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                                                        ) : (
-                                                            <Copy className="w-3.5 h-3.5" />
-                                                        )}
-                                                    </Button>
                                                     {quote.can_delete !== false && (
                                                         <DeleteQuoteDrawer quote={quote} onDelete={handleDelete} isDeleting={isDeleting === quote.id} />
                                                     )}
@@ -1089,6 +1114,12 @@ export default function Dashboard() {
                 quoteId={reassignTargetQuote?.id ?? null}
                 quoteName={reassignTargetQuote?.quote_name}
                 onReassigned={() => void fetchQuotes()}
+            />
+            <ManageQuoteSharesDialog
+                open={!!manageSharesTargetQuote}
+                onOpenChange={(open) => !open && setManageSharesTargetQuote(null)}
+                quoteId={manageSharesTargetQuote?.id ?? null}
+                quoteName={manageSharesTargetQuote?.quote_name}
             />
             <DeleteQuoteDrawer
                 key={deleteTargetQuote?.id ?? 'none'}

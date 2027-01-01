@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { ExternalLink, FileText, Image as ImageIcon, Layers, Link2, Loader2 } from 'lucide-react';
+import { ExternalLink, FileText, Image as ImageIcon, Layers, Link2, Loader2, RefreshCw } from 'lucide-react';
 import API from '@/services/api';
 import {
   Dialog,
@@ -9,6 +9,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { Button } from '@/components/ui/button';
 import { SupportFileCard } from '@/components/support/SupportFileCard';
 import type { SupportPreviewableAttachment } from '@/components/support/SupportAttachmentPreviewModal';
 import { QuoteShareCard } from '@/components/messaging/QuoteShareCard';
@@ -32,7 +33,7 @@ export function ChatSharedMediaDialog({
 }: ChatSharedMediaDialogProps) {
   const [tab, setTab] = useState<'media' | 'files' | 'links' | 'quotes'>('media');
 
-  const { data, isLoading } = useQuery<ChatMediaBundle>({
+  const { data, isLoading, isError, refetch } = useQuery<ChatMediaBundle>({
     queryKey: ['chat', 'media', roomId],
     queryFn: async () => {
       const { data: res } = await API.get(`/chat/rooms/${roomId}/media`);
@@ -42,6 +43,7 @@ export function ChatSharedMediaDialog({
   });
 
   const media = data?.media ?? [];
+  const imageMedia = media.filter((a) => a.kind === 'image');
   const files = data?.files ?? [];
   const links = data?.links ?? [];
   const quotes = data?.quotes ?? [];
@@ -64,7 +66,7 @@ export function ChatSharedMediaDialog({
           <DialogDescription>Browse photos, files, links, and shared quotes from this chat.</DialogDescription>
         </DialogHeader>
 
-        <div className="grid grid-cols-4 gap-1 rounded-xl border border-border bg-muted/50 p-1">
+        <div role="tablist" aria-label="Shared items" className="grid grid-cols-4 gap-1 rounded-xl border border-border bg-muted/50 p-1">
           {[
             { id: 'media', label: `Media (${media.length})`, icon: ImageIcon },
             { id: 'files', label: `Files (${files.length})`, icon: FileText },
@@ -74,6 +76,8 @@ export function ChatSharedMediaDialog({
             <button
               key={t.id}
               type="button"
+              role="tab"
+              aria-selected={tab === t.id}
               onClick={() => setTab(t.id as typeof tab)}
               className={cn(
                 'flex items-center justify-center gap-1 rounded-lg py-1.5 text-xs font-semibold transition-colors cursor-pointer',
@@ -92,17 +96,27 @@ export function ChatSharedMediaDialog({
               <Loader2 className="h-4 w-4 animate-spin mr-2" />
               Loading shared items...
             </div>
+          ) : isError ? (
+            <div className="py-10 text-center space-y-2.5">
+              <p className="text-xs text-destructive">Could not load shared items.</p>
+              <Button size="sm" variant="outline" onClick={() => void refetch()}>
+                <RefreshCw className="h-3.5 w-3.5 mr-1.5" /> Retry
+              </Button>
+            </div>
           ) : tab === 'media' ? (
             media.length === 0 ? (
               <div className="py-12 text-center text-xs text-muted-foreground">No shared images or audio yet.</div>
             ) : (
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
-                {media.map((a, idx) =>
+                {media.map((a) =>
                   a.kind === 'image' ? (
                     <button
                       key={a.id}
                       type="button"
-                      onClick={() => onPreviewAttachments(toPreviewList(media), idx)}
+                      onClick={() => {
+                        const imgIdx = imageMedia.findIndex((i) => i.id === a.id);
+                        onPreviewAttachments(toPreviewList(imageMedia), Math.max(0, imgIdx));
+                      }}
                       className="group relative aspect-square overflow-hidden rounded-xl border border-border bg-muted cursor-pointer"
                     >
                       <img

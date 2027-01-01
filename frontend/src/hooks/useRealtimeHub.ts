@@ -13,6 +13,21 @@ function createTabId(): string {
   return `tab-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+function resolveRealtimeWsOrigin(): string {
+  const configured = (import.meta.env.VITE_BACKEND_URL || '').trim().replace(/\/$/, '');
+  if (configured && /^https?:\/\//i.test(configured)) {
+    try {
+      const parsed = new URL(configured);
+      const proto = parsed.protocol === 'https:' ? 'wss:' : 'ws:';
+      return `${proto}//${parsed.host}`;
+    } catch {
+      // fall through to window.location
+    }
+  }
+  const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return `${proto}//${window.location.host}`;
+}
+
 /**
  * Maintains a single WebSocket connection to the Cloudflare Durable Object `WorkspaceRealtimeHub`
  * per authenticated browser tab, plus visible-tab activity heartbeats for the 30-min email digest latch.
@@ -20,23 +35,48 @@ function createTabId(): string {
  */
 export function useRealtimeHub(): void {
   const { user, logout, refreshUser } = useAuth();
+  const userId = user?.id ?? null;
   const queryClient = useQueryClient();
   const tabIdRef = useRef<string | null>(null);
   const lastInteractionRef = useRef<number>(0);
+  const logoutRef = useRef(logout);
+  const refreshUserRef = useRef(refreshUser);
 
   useEffect(() => {
-    if (!user) return;
+    logoutRef.current = logout;
+    refreshUserRef.current = refreshUser;
+  }, [logout, refreshUser]);
+
+  useEffect(() => {
+    if (!userId) return;
     if (!tabIdRef.current) {
       tabIdRef.current = createTabId();
     }
     lastInteractionRef.current = Date.now();
 
     let closed = false;
+    let pausedByTabLimit = false;
     let ws: WebSocket | null = null;
     let reconnectTimer: number | null = null;
     let pingTimer: number | null = null;
     let heartbeatTimer: number | null = null;
     let attempt = 0;
+
+    const clearReconnectTimer = () => {
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+    };
+
+    const scheduleReconnect = (delayMs: number) => {
+      if (closed) return;
+      clearReconnectTimer();
+      reconnectTimer = window.setTimeout(() => {
+        reconnectTimer = null;
+        void connect();
+      }, delayMs);
+    };
 
     const markInteraction = () => {
       lastInteractionRef.current = Date.now();
@@ -63,6 +103,11 @@ export function useRealtimeHub(): void {
       if (document.visibilityState === 'visible') {
         markInteraction();
         sendHeartbeat();
+        if (pausedByTabLimit && !closed) {
+          pausedByTabLimit = false;
+          attempt = 0;
+          void connect();
+        }
       } else if (ws && ws.readyState === WebSocket.OPEN) {
         try {
           ws.send(JSON.stringify({ type: 'presence', active: false }));
@@ -119,12 +164,13 @@ export function useRealtimeHub(): void {
           }
           break;
         case 'session_policy_changed':
-          void refreshUser();
+          void refreshUserRef.current();
           void queryClient.invalidateQueries({ queryKey: ['inbox', 'global'] });
           break;
         case 'force_disconnect':
           closed = true;
-          void logout();
+          clearReconnectTimer();
+          void logoutRef.current();
           break;
         default:
           break;
@@ -133,18 +179,20 @@ export function useRealtimeHub(): void {
 
     const connect = async () => {
       if (closed) return;
+      clearReconnectTimer();
       try {
         const { data } = await API.post<{ enabled?: boolean; ticket?: string | null }>('/realtime/ticket');
         if (closed || !data?.enabled || !data?.ticket) {
           return;
         }
-        const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-        const wsUrl = `${proto}//${window.location.host}/api/realtime/ws?ticket=${encodeURIComponent(data.ticket)}&tabId=${encodeURIComponent(tabIdRef.current || '')}`;
+        const wsOrigin = resolveRealtimeWsOrigin();
+        const wsUrl = `${wsOrigin}/api/realtime/ws?ticket=${encodeURIComponent(data.ticket)}&tabId=${encodeURIComponent(tabIdRef.current || '')}`;
         const socket = new WebSocket(wsUrl);
         ws = socket;
 
         socket.onopen = () => {
           attempt = 0;
+          pausedByTabLimit = false;
           // Catch up any queries missed while disconnected
           void queryClient.invalidateQueries({ queryKey: ['nav', 'badges'] });
           void queryClient.invalidateQueries({ queryKey: ['chat', 'rooms'] });
@@ -175,18 +223,26 @@ export function useRealtimeHub(): void {
             window.clearInterval(pingTimer);
             pingTimer = null;
           }
+          if (closed) return;
           if (closeEv.code === 4001) {
             closed = true;
-            void logout();
+            void logoutRef.current();
             return;
           }
-          if (!closed) {
-            attempt = Math.min(attempt + 1, 6);
-            const delayMs = Math.min(30_000, 1500 * Math.pow(2, attempt - 1));
-            reconnectTimer = window.setTimeout(() => {
-              void connect();
-            }, delayMs);
+          if (closeEv.code === 4002) {
+            // Tab cap reached — stay paused until the user focuses this tab again
+            pausedByTabLimit = true;
+            return;
           }
+          if (closeEv.code === 4003) {
+            // 1h session lifetime expired — re-mint a fresh ticket cleanly
+            attempt = 0;
+            scheduleReconnect(300);
+            return;
+          }
+          attempt = Math.min(attempt + 1, 6);
+          const delayMs = Math.min(30_000, 1500 * Math.pow(2, attempt - 1));
+          scheduleReconnect(delayMs);
         };
 
         socket.onerror = () => {
@@ -196,14 +252,16 @@ export function useRealtimeHub(): void {
             // ignore
           }
         };
-      } catch {
-        if (!closed) {
-          attempt = Math.min(attempt + 1, 6);
-          const delayMs = Math.min(30_000, 3000 * Math.pow(2, attempt - 1));
-          reconnectTimer = window.setTimeout(() => {
-            void connect();
-          }, delayMs);
+      } catch (err: unknown) {
+        if (closed) return;
+        const status = (err as { response?: { status?: number } })?.response?.status;
+        if (status === 401 || status === 403) {
+          closed = true;
+          return;
         }
+        attempt = Math.min(attempt + 1, 6);
+        const delayMs = Math.min(30_000, 3000 * Math.pow(2, attempt - 1));
+        scheduleReconnect(delayMs);
       }
     };
 
@@ -214,7 +272,7 @@ export function useRealtimeHub(): void {
       window.removeEventListener('pointerdown', markInteraction);
       window.removeEventListener('keydown', markInteraction);
       document.removeEventListener('visibilitychange', handleVisibilityChange);
-      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      clearReconnectTimer();
       if (pingTimer) window.clearInterval(pingTimer);
       if (heartbeatTimer) window.clearInterval(heartbeatTimer);
       if (ws) {
@@ -225,5 +283,5 @@ export function useRealtimeHub(): void {
         }
       }
     };
-  }, [user, queryClient, logout, refreshUser]);
+  }, [userId, queryClient]);
 }

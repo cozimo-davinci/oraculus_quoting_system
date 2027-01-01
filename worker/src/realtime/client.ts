@@ -1,4 +1,4 @@
-import type { RealtimeHubEvent } from '@sliding-doors/shared';
+import type { RealtimeHubEvent, UserRole } from '@sliding-doors/shared';
 import type { Env } from '../env';
 
 const WORKSPACE_HUB_NAME = 'default-workspace';
@@ -15,7 +15,7 @@ export function getRealtimeHubStub(env: Env): DurableObjectStub | null {
  */
 export async function pushRealtimeEvent(
   env: Env,
-  target: { userIds?: string[]; broadcastAll?: boolean },
+  target: { userIds?: string[]; broadcastAll?: boolean; minRole?: UserRole },
   event: Omit<RealtimeHubEvent, 'ts'>
 ): Promise<void> {
   const stub = getRealtimeHubStub(env);

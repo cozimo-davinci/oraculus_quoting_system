@@ -1,24 +1,27 @@
 import { DurableObject } from 'cloudflare:workers';
-import type { RealtimeHubEvent } from '@sliding-doors/shared';
+import { hasRoleAtLeast, type RealtimeHubEvent, type UserRole } from '@sliding-doors/shared';
 import type { Env } from '../env';
 
 interface SocketAttachment {
   userId: string;
+  role: UserRole;
   tabId: string;
   active: boolean;
   connectedAt: number;
   lastHeartbeatAt: number;
+  expiresAt: number;
 }
 
 const MAX_SOCKETS_PER_USER = 6;
 const TICKET_TTL_MS = 30_000;
-const WORKSPACE_HUB_NAME = 'default-workspace';
+const MAX_SOCKET_TTL_MS = 60 * 60_000; // 1 hour max session lifetime before forced re-auth
+const MAX_CLIENT_FRAME_BYTES = 2048;
 
 /**
  * Single workspace-scoped Cloudflare Durable Object using the WebSocket Hibernation API.
  * - Hibernated connections bill 0 GB-s while idle.
  * - Postgres remains the sole durable source of truth; this hub delivers sub-second push signals,
- *   CSRF-safe 30s single-use WS tickets, active-tab presence, and instant force-disconnect / revocation events.
+ *   CSRF-safe 30s single-use WS tickets, active-tab presence, role-scoped pushes, and forced disconnects.
  */
 export class WorkspaceRealtimeHub extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
@@ -28,9 +31,16 @@ export class WorkspaceRealtimeHub extends DurableObject<Env> {
         CREATE TABLE IF NOT EXISTS ws_tickets (
           ticket TEXT PRIMARY KEY,
           user_id TEXT NOT NULL,
+          role TEXT NOT NULL DEFAULT 'user',
           expires_at INTEGER NOT NULL
         );
       `);
+      // Additive column safety if existing DO SQLite table was created prior to role column
+      try {
+        this.ctx.storage.sql.exec(`ALTER TABLE ws_tickets ADD COLUMN role TEXT NOT NULL DEFAULT 'user';`);
+      } catch {
+        // Column already exists
+      }
     });
   }
 
@@ -38,38 +48,41 @@ export class WorkspaceRealtimeHub extends DurableObject<Env> {
     this.ctx.storage.sql.exec('DELETE FROM ws_tickets WHERE expires_at <= ?', Date.now());
   }
 
-  private issueTicket(userId: string): { ticket: string; expiresAt: number } {
+  private issueTicket(userId: string, role: UserRole): { ticket: string; expiresAt: number } {
     this.pruneExpiredTickets();
     const ticket = `${crypto.randomUUID()}-${crypto.randomUUID().slice(0, 8)}`;
     const expiresAt = Date.now() + TICKET_TTL_MS;
     this.ctx.storage.sql.exec(
-      'INSERT INTO ws_tickets (ticket, user_id, expires_at) VALUES (?, ?, ?)',
+      'INSERT INTO ws_tickets (ticket, user_id, role, expires_at) VALUES (?, ?, ?, ?)',
       ticket,
       userId,
+      role,
       expiresAt
     );
     return { ticket, expiresAt };
   }
 
-  private consumeTicket(ticket: string, expectedUserId: string): boolean {
+  private consumeTicket(ticket: string, expectedUserId: string): { ok: boolean; role: UserRole } {
     const now = Date.now();
     this.pruneExpiredTickets();
     const rows = this.ctx.storage.sql
-      .exec<{ user_id: string; expires_at: number }>(
-        'SELECT user_id, expires_at FROM ws_tickets WHERE ticket = ?',
+      .exec<{ user_id: string; role: string; expires_at: number }>(
+        'SELECT user_id, role, expires_at FROM ws_tickets WHERE ticket = ?',
         ticket
       )
       .toArray();
-    if (rows.length === 0) return false;
+    if (rows.length === 0) return { ok: false, role: 'user' };
     const row = rows[0];
     this.ctx.storage.sql.exec('DELETE FROM ws_tickets WHERE ticket = ?', ticket);
-    return row.user_id === expectedUserId && row.expires_at > now;
+    const valid = row.user_id === expectedUserId && row.expires_at > now;
+    const role: UserRole =
+      row.role === 'sysadmin' ? 'sysadmin' : row.role === 'admin' ? 'admin' : 'user';
+    return { ok: valid, role };
   }
 
   private getSocketsForUser(userId: string): WebSocket[] {
-    const all = this.ctx.getWebSockets();
     const matched: WebSocket[] = [];
-    for (const ws of all) {
+    for (const ws of this.ctx.getWebSockets()) {
       const att = ws.deserializeAttachment() as SocketAttachment | null;
       if (att && att.userId === userId) {
         matched.push(ws);
@@ -78,14 +91,27 @@ export class WorkspaceRealtimeHub extends DurableObject<Env> {
     return matched;
   }
 
+  private isExpired(att: SocketAttachment, now: number): boolean {
+    return typeof att.expiresAt === 'number' && att.expiresAt > 0 && now >= att.expiresAt;
+  }
+
   private pushToUsers(userIds: string[], event: RealtimeHubEvent): { delivered: number } {
     const targetSet = new Set(userIds.filter(Boolean));
     if (targetSet.size === 0) return { delivered: 0 };
     const serialized = JSON.stringify(event);
+    const now = Date.now();
     let delivered = 0;
     for (const ws of this.ctx.getWebSockets()) {
       const att = ws.deserializeAttachment() as SocketAttachment | null;
       if (!att || !targetSet.has(att.userId)) continue;
+      if (this.isExpired(att, now)) {
+        try {
+          ws.close(4003, 'Session expired');
+        } catch {
+          // ignore
+        }
+        continue;
+      }
       try {
         ws.send(serialized);
         delivered += 1;
@@ -100,10 +126,24 @@ export class WorkspaceRealtimeHub extends DurableObject<Env> {
     return { delivered };
   }
 
-  private broadcastAll(event: RealtimeHubEvent): { delivered: number } {
+  private broadcastAll(event: RealtimeHubEvent, minRole?: UserRole): { delivered: number } {
     const serialized = JSON.stringify(event);
+    const now = Date.now();
     let delivered = 0;
     for (const ws of this.ctx.getWebSockets()) {
+      const att = ws.deserializeAttachment() as SocketAttachment | null;
+      if (!att) continue;
+      if (this.isExpired(att, now)) {
+        try {
+          ws.close(4003, 'Session expired');
+        } catch {
+          // ignore
+        }
+        continue;
+      }
+      if (minRole && !hasRoleAtLeast(att.role || 'user', minRole)) {
+        continue;
+      }
       try {
         ws.send(serialized);
         delivered += 1;
@@ -119,6 +159,8 @@ export class WorkspaceRealtimeHub extends DurableObject<Env> {
   }
 
   private disconnectUser(userId: string, reason = 'Account deactivated'): { closed: number } {
+    // Purge any unconsumed tickets so a deactivated/signed-out user cannot immediately reconnect
+    this.ctx.storage.sql.exec('DELETE FROM ws_tickets WHERE user_id = ?', userId);
     const sockets = this.getSocketsForUser(userId);
     const payload = JSON.stringify({
       type: 'force_disconnect',
@@ -145,7 +187,6 @@ export class WorkspaceRealtimeHub extends DurableObject<Env> {
   async fetch(request: Request): Promise<Response> {
     const url = new URL(request.url);
 
-    // WebSocket upgrade path (already authenticated & Origin-checked by Worker route)
     if (url.pathname === '/ws') {
       const upgradeHeader = request.headers.get('Upgrade');
       if (!upgradeHeader || upgradeHeader.toLowerCase() !== 'websocket') {
@@ -155,11 +196,14 @@ export class WorkspaceRealtimeHub extends DurableObject<Env> {
       const ticket = url.searchParams.get('ticket') || '';
       const tabId = (url.searchParams.get('tabId') || crypto.randomUUID()).slice(0, 64);
 
-      if (!userId || !ticket || !this.consumeTicket(ticket, userId)) {
+      if (!userId || !ticket) {
+        return new Response('Invalid or expired realtime ticket', { status: 401 });
+      }
+      const consumed = this.consumeTicket(ticket, userId);
+      if (!consumed.ok) {
         return new Response('Invalid or expired realtime ticket', { status: 401 });
       }
 
-      // Enforce max open tabs per user by evicting oldest socket if exceeded
       const existing = this.getSocketsForUser(userId);
       if (existing.length >= MAX_SOCKETS_PER_USER) {
         const sorted = [...existing].sort((a, b) => {
@@ -183,30 +227,35 @@ export class WorkspaceRealtimeHub extends DurableObject<Env> {
       this.ctx.acceptWebSocket(server);
       server.serializeAttachment({
         userId,
+        role: consumed.role,
         tabId,
         active: true,
         connectedAt: now,
         lastHeartbeatAt: now,
+        expiresAt: now + MAX_SOCKET_TTL_MS,
       } satisfies SocketAttachment);
 
       return new Response(null, { status: 101, webSocket: client });
     }
 
     if (request.method === 'POST' && url.pathname === '/ticket') {
-      const body = (await request.json()) as { userId?: string };
+      const body = (await request.json()) as { userId?: string; role?: UserRole };
       if (!body.userId) return Response.json({ error: 'userId required' }, { status: 400 });
-      return Response.json(this.issueTicket(body.userId));
+      const role: UserRole =
+        body.role === 'sysadmin' ? 'sysadmin' : body.role === 'admin' ? 'admin' : 'user';
+      return Response.json(this.issueTicket(body.userId, role));
     }
 
     if (request.method === 'POST' && url.pathname === '/push') {
       const body = (await request.json()) as {
         userIds?: string[];
         broadcastAll?: boolean;
+        minRole?: UserRole;
         event?: RealtimeHubEvent;
       };
       if (!body.event) return Response.json({ error: 'event required' }, { status: 400 });
       if (body.broadcastAll) {
-        return Response.json(this.broadcastAll(body.event));
+        return Response.json(this.broadcastAll(body.event, body.minRole));
       }
       return Response.json(this.pushToUsers(body.userIds || [], body.event));
     }
@@ -223,7 +272,7 @@ export class WorkspaceRealtimeHub extends DurableObject<Env> {
       const now = Date.now();
       for (const ws of this.ctx.getWebSockets()) {
         const att = ws.deserializeAttachment() as SocketAttachment | null;
-        if (!att) continue;
+        if (!att || this.isExpired(att, now)) continue;
         connectedUsers.add(att.userId);
         if (att.active && now - att.lastHeartbeatAt < 15 * 60_000) {
           activeUsers.add(att.userId);
@@ -240,16 +289,21 @@ export class WorkspaceRealtimeHub extends DurableObject<Env> {
   }
 
   async webSocketMessage(ws: WebSocket, message: string | ArrayBuffer): Promise<void> {
-    if (typeof message !== 'string') return;
+    if (typeof message !== 'string' || message.length > MAX_CLIENT_FRAME_BYTES) return;
     try {
-      const parsed = JSON.parse(message) as { type?: string; active?: boolean };
       const att = ws.deserializeAttachment() as SocketAttachment | null;
       if (!att) return;
+      const now = Date.now();
+      if (this.isExpired(att, now)) {
+        ws.close(4003, 'Session expired');
+        return;
+      }
+      const parsed = JSON.parse(message) as { type?: string; active?: boolean };
       if (parsed.type === 'ping' || parsed.type === 'presence') {
         const updated: SocketAttachment = {
           ...att,
           active: typeof parsed.active === 'boolean' ? parsed.active : att.active,
-          lastHeartbeatAt: Date.now(),
+          lastHeartbeatAt: now,
         };
         ws.serializeAttachment(updated);
         if (parsed.type === 'ping') {
@@ -257,7 +311,7 @@ export class WorkspaceRealtimeHub extends DurableObject<Env> {
         }
       }
     } catch {
-      // Ignore malformed client frames
+      // Ignore malformed frames
     }
   }
 
@@ -275,50 +329,5 @@ export class WorkspaceRealtimeHub extends DurableObject<Env> {
     } catch {
       // ignore
     }
-  }
-}
-
-export function getRealtimeHubStub(env: Env): DurableObjectStub | null {
-  if (!env.REALTIME_HUB) return null;
-  const id = env.REALTIME_HUB.idFromName(WORKSPACE_HUB_NAME);
-  return env.REALTIME_HUB.get(id);
-}
-
-/**
- * Best-effort push to connected WebSocket sessions via the workspace Durable Object.
- * Postgres is always written first; failures here are non-fatal because clients resync via cursors.
- */
-export async function pushRealtimeEvent(
-  env: Env,
-  target: { userIds?: string[]; broadcastAll?: boolean },
-  event: Omit<RealtimeHubEvent, 'ts'>
-): Promise<void> {
-  const stub = getRealtimeHubStub(env);
-  if (!stub) return;
-  try {
-    await stub.fetch('https://realtime-hub/push', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        ...target,
-        event: { ...event, ts: new Date().toISOString() },
-      }),
-    });
-  } catch {
-    // Non-fatal; clients catch up on next poll or reconnect
-  }
-}
-
-export async function forceDisconnectUserSockets(env: Env, userId: string, reason?: string): Promise<void> {
-  const stub = getRealtimeHubStub(env);
-  if (!stub) return;
-  try {
-    await stub.fetch('https://realtime-hub/disconnect', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ userId, reason }),
-    });
-  } catch {
-    // Non-fatal
   }
 }

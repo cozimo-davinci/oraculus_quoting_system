@@ -1,14 +1,15 @@
 import { useNavigate } from 'react-router-dom';
-import { ExternalLink, FileText, Lock, ShieldAlert } from 'lucide-react';
+import { ExternalLink, FileText, Lock, Shield, ShieldAlert } from 'lucide-react';
 import type { ChatQuoteCardDTO } from '@sliding-doors/shared';
 import { ProductThumbnail } from '@/components/products/ProductThumbnail';
 import { Button } from '@/components/ui/button';
 
 interface QuoteShareCardProps {
   card: ChatQuoteCardDTO;
+  onManageAccess?: (quoteId: string, quoteName: string | null) => void;
 }
 
-export function QuoteShareCard({ card }: QuoteShareCardProps) {
+export function QuoteShareCard({ card, onManageAccess }: QuoteShareCardProps) {
   const navigate = useNavigate();
 
   if (!card.accessible) {
@@ -121,6 +122,19 @@ export function QuoteShareCard({ card }: QuoteShareCardProps) {
           <FileText className="h-3 w-3 mr-1" />
           PDF
         </Button>
+        {card.canEdit && onManageAccess && (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            title="Manage shared read-only access"
+            aria-label="Manage shared read-only access"
+            onClick={() => onManageAccess(card.quoteId, card.quoteName)}
+            className="h-7 px-2 text-[11px]"
+          >
+            <Shield className="h-3 w-3" />
+          </Button>
+        )}
       </div>
     </div>
   );

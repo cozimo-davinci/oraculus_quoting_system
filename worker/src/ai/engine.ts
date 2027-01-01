@@ -527,12 +527,43 @@ export async function executeAgentTurn(
         const isAdmin = hasRoleAtLeast(params.actorRole, 'admin');
         let participantIds: string[] = [];
         if (!isAdmin) {
-          const { data: partRows } = await adminDb
-            .from('quote_participants')
-            .select('quote_id')
-            .eq('user_id', params.userId)
-            .limit(200);
-          participantIds = (partRows || []).map((r) => String(r.quote_id)).filter(Boolean);
+          const [{ data: partRows }, { data: userShares }, { data: memberRooms }] = await Promise.all([
+            adminDb.from('quote_participants').select('quote_id').eq('user_id', params.userId).limit(200),
+            adminDb
+              .from('quote_read_shares')
+              .select('quote_id')
+              .eq('scope_type', 'user')
+              .eq('grantee_user_id', params.userId)
+              .is('revoked_at', null)
+              .limit(200),
+            adminDb
+              .from('chat_room_members')
+              .select('room_id')
+              .eq('user_id', params.userId)
+              .is('left_at', null)
+              .limit(100),
+          ]);
+          const roomIds = (memberRooms || []).map((r) => String(r.room_id)).filter(Boolean);
+          const roomShares =
+            roomIds.length > 0
+              ? (
+                  await adminDb
+                    .from('quote_read_shares')
+                    .select('quote_id')
+                    .eq('scope_type', 'room')
+                    .in('room_id', roomIds)
+                    .is('revoked_at', null)
+                    .limit(200)
+                ).data || []
+              : [];
+
+          participantIds = Array.from(
+            new Set([
+              ...(partRows || []).map((r) => String(r.quote_id)),
+              ...(userShares || []).map((r) => String(r.quote_id)),
+              ...roomShares.map((r) => String(r.quote_id)),
+            ])
+          ).filter(Boolean);
         }
 
         let q = adminDb
@@ -583,18 +614,26 @@ export async function executeAgentTurn(
         } else {
           const { data: row } = await adminDb.from('quotes').select('*').eq('id', qId).maybeSingle();
           let canView = false;
+          let canEdit = false;
           if (row) {
             const isAdmin = hasRoleAtLeast(params.actorRole, 'admin');
             if (isAdmin || row.created_by === params.userId || row.assigned_to === params.userId) {
               canView = true;
+              canEdit = true;
             } else {
-              const { data: part } = await adminDb
-                .from('quote_participants')
-                .select('quote_id')
-                .eq('quote_id', qId)
-                .eq('user_id', params.userId)
-                .maybeSingle();
-              canView = Boolean(part);
+              const [{ data: part }, { data: hasShare }] = await Promise.all([
+                adminDb
+                  .from('quote_participants')
+                  .select('quote_id')
+                  .eq('quote_id', qId)
+                  .eq('user_id', params.userId)
+                  .maybeSingle(),
+                adminDb.rpc('has_active_quote_read_share', {
+                  p_quote_id: qId,
+                  p_user_id: params.userId,
+                }),
+              ]);
+              canView = Boolean(part) || Boolean(hasShare);
             }
           }
           if (!row || !canView) {
@@ -607,6 +646,7 @@ export async function executeAgentTurn(
             toolSummary = `Loaded "${normalized.quoteName || qId.slice(0, 8)}" (${repriced.options.length} option${repriced.options.length === 1 ? '' : 's'})`;
             toolOutput = {
               quoteId: normalized.id,
+              readOnly: !canEdit,
               quoteName: normalized.quoteName,
               customerName: normalized.customerName || null,
               email: normalized.email || null,

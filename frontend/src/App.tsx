@@ -8,6 +8,7 @@ import SidebarLayout from '@/app/layout/SidebarLayout';
 import { RouteErrorBoundary } from '@/components/RouteErrorBoundary';
 import { Toaster } from '@/components/ui/sonner';
 import { AuthProvider, useAuth } from '@/context/AuthContext';
+import { useRealtimeHub } from '@/hooks/useRealtimeHub';
 import { lazyWithRetry } from '@/lib/lazyWithRetry';
 import { prefetchRoute, routeLoaders } from '@/lib/routePrefetch';
 import { queryClient } from '@/lib/queryClient';
@@ -42,6 +43,11 @@ function LazyPage({ children }: { children: React.ReactNode }) {
   return <Suspense fallback={<RouteLoader />}>{children}</Suspense>;
 }
 
+function RealtimeBridge() {
+  useRealtimeHub();
+  return null;
+}
+
 const ProtectedRoute = ({ requiredRole }: { requiredRole?: UserRole }) => {
   const { user, isLoading } = useAuth();
 
@@ -61,7 +67,12 @@ const ProtectedRoute = ({ requiredRole }: { requiredRole?: UserRole }) => {
     return <Navigate to="/dashboard" replace />;
   }
 
-  return <Outlet />;
+  return (
+    <>
+      {!requiredRole && <RealtimeBridge />}
+      <Outlet />
+    </>
+  );
 };
 
 const router = createBrowserRouter([

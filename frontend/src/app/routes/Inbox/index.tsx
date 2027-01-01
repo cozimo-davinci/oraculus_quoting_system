@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Navigate, useNavigate, useParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import { toast } from 'sonner';
 import API from '@/services/api';
+import { useNavigationBadges } from '@/hooks/useNavigationBadges';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 
@@ -93,7 +94,9 @@ export default function InboxPage() {
   const { tab } = useParams<{ tab?: string }>();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
+  const { inboxUnread } = useNavigationBadges();
   const [unreadOnly, setUnreadOnly] = useState(false);
+  const lastSeenSyncedAtRef = useRef<number>(0);
 
   const activeTab = tab === 'global' ? 'global' : tab === 'personal' ? 'personal' : null;
 
@@ -125,12 +128,18 @@ export default function InboxPage() {
     refetchIntervalInBackground: false,
   });
 
-  // Update global watermark whenever the Global tab finishes loading
+  // Update global watermark strictly when fresh Global Activity data finishes loading
   useEffect(() => {
-    if (activeTab === 'global' && globalQuery.isSuccess) {
+    if (
+      activeTab === 'global' &&
+      globalQuery.isSuccess &&
+      !globalQuery.isFetching &&
+      globalQuery.dataUpdatedAt > lastSeenSyncedAtRef.current
+    ) {
+      lastSeenSyncedAtRef.current = globalQuery.dataUpdatedAt;
       void API.post('/inbox/global/seen').catch(() => {});
     }
-  }, [activeTab, globalQuery.isSuccess]);
+  }, [activeTab, globalQuery.isSuccess, globalQuery.isFetching, globalQuery.dataUpdatedAt]);
 
   const markReadMutation = useMutation({
     mutationFn: async (id: string) => {
@@ -169,7 +178,10 @@ export default function InboxPage() {
   }
 
   const personalItems = personalQuery.data?.items ?? [];
-  const personalUnread = personalQuery.data?.unreadCount ?? 0;
+  const personalUnread =
+    activeTab === 'personal' && personalQuery.data
+      ? personalQuery.data.unreadCount
+      : inboxUnread;
   const globalItems = globalQuery.data?.items ?? [];
 
   return (
@@ -216,9 +228,11 @@ export default function InboxPage() {
 
       {/* Tab Switcher + Filters */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
-        <div className="inline-flex items-center rounded-xl border border-border bg-muted/50 p-1">
+        <div role="tablist" aria-label="Inbox sections" className="inline-flex items-center rounded-xl border border-border bg-muted/50 p-1">
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === 'personal'}
             onClick={() => navigate('/inbox/personal')}
             className={cn(
               'inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs sm:text-sm font-semibold transition-all cursor-pointer',
@@ -237,6 +251,8 @@ export default function InboxPage() {
           </button>
           <button
             type="button"
+            role="tab"
+            aria-selected={activeTab === 'global'}
             onClick={() => navigate('/inbox/global')}
             className={cn(
               'inline-flex items-center gap-1.5 rounded-lg px-3.5 py-1.5 text-xs sm:text-sm font-semibold transition-all cursor-pointer',
@@ -254,6 +270,7 @@ export default function InboxPage() {
           <div className="flex items-center gap-2">
             <button
               type="button"
+              aria-pressed={unreadOnly}
               onClick={() => setUnreadOnly((prev) => !prev)}
               className={cn(
                 'h-8 rounded-xl border px-3 text-xs font-semibold transition-colors cursor-pointer',
@@ -287,6 +304,15 @@ export default function InboxPage() {
             <div className="flex items-center justify-center py-14 text-sm text-muted-foreground">
               <Loader2 className="h-5 w-5 animate-spin mr-2" />
               Loading personal notifications...
+            </div>
+          ) : personalQuery.isError ? (
+            <div className="py-14 px-6 text-center space-y-3">
+              <div className="text-sm font-semibold text-destructive">
+                Could not load personal notifications
+              </div>
+              <Button size="sm" variant="outline" onClick={() => void personalQuery.refetch()}>
+                <RefreshCw className="h-3.5 w-3.5 mr-1.5" /> Retry
+              </Button>
             </div>
           ) : personalItems.length === 0 ? (
             <div className="py-14 px-6 text-center">
@@ -341,6 +367,7 @@ export default function InboxPage() {
                         size="icon-sm"
                         variant="ghost"
                         title="Mark read"
+                        aria-label="Mark notification as read"
                         onClick={() => markReadMutation.mutate(item.id)}
                         className="h-8 w-8 text-muted-foreground hover:text-foreground"
                       >
@@ -351,6 +378,7 @@ export default function InboxPage() {
                       size="icon-sm"
                       variant="ghost"
                       title="Archive"
+                      aria-label="Archive notification"
                       onClick={() => archiveMutation.mutate(item.id)}
                       className="h-8 w-8 text-muted-foreground hover:text-destructive"
                     >
@@ -377,6 +405,15 @@ export default function InboxPage() {
             <div className="flex items-center justify-center py-14 text-sm text-muted-foreground">
               <Loader2 className="h-5 w-5 animate-spin mr-2" />
               Loading global activity...
+            </div>
+          ) : globalQuery.isError ? (
+            <div className="py-14 px-6 text-center space-y-3">
+              <div className="text-sm font-semibold text-destructive">
+                Could not load global activity
+              </div>
+              <Button size="sm" variant="outline" onClick={() => void globalQuery.refetch()}>
+                <RefreshCw className="h-3.5 w-3.5 mr-1.5" /> Retry
+              </Button>
             </div>
           ) : globalItems.length === 0 ? (
             <div className="py-14 px-6 text-center">

@@ -1,3 +1,4 @@
+import { useEffect, useRef } from 'react';
 import { useQuoteStore } from '../../app/store/quoteStore';
 import { Card } from '@/components/ui/card';
 import { Switch } from '@/components/ui/switch';
@@ -25,8 +26,14 @@ const SECTION_CARD = 'p-4 sm:p-5 bg-muted/35 dark:bg-background/60 border border
 const TILE_SELECTED = 'bg-primary/10 dark:bg-primary/15 border-primary text-foreground shadow-xs';
 const TILE_IDLE = 'bg-card border-border text-foreground hover:bg-accent/60 hover:border-primary/40';
 
-export default function AccessoriesPanel() {
+export default function AccessoriesPanel({ isReadOnly = false }: { isReadOnly?: boolean }) {
     const config = useQuoteStore();
+    const contentRef = useRef<HTMLDivElement>(null);
+
+    useEffect(() => {
+        const el = contentRef.current as (HTMLDivElement & { inert?: boolean }) | null;
+        if (el) el.inert = isReadOnly;
+    }, [isReadOnly]);
 
     const activeW = config.isCustom ? config.customW : config.standardW;
     const activeH = config.isCustom ? config.customH : config.standardH;
@@ -85,6 +92,7 @@ export default function AccessoriesPanel() {
                 ))}
             </div>
 
+            <div ref={contentRef} aria-disabled={isReadOnly} className={isReadOnly ? 'opacity-75 select-none' : undefined}>
             {config.accessoriesSubTab === 'general' && (
                 <div className="space-y-7 animate-in slide-in-from-right duration-300">
                     {/* LOCKS */}
@@ -591,6 +599,7 @@ export default function AccessoriesPanel() {
                     </section>
                 </div>
             )}
+            </div>
         </div>
     );
 }

@@ -10,6 +10,7 @@ import {
   createPublicSupabase,
   fetchUserProfile,
   invalidateProfileCache,
+  peekVerifiedJwt,
   setSessionCookies,
   clearSessionCookies,
   resolveActor,
@@ -17,6 +18,7 @@ import {
   ProfileLookupError,
   ProfileNotFoundError,
 } from '../auth/session';
+import { forceDisconnectUserSockets } from '../realtime/client';
 
 export const authRoutes = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
@@ -194,10 +196,14 @@ authRoutes.patch('/me', async (c) => {
   }
 });
 
-// POST /api/auth/logout — revokes Supabase session server-side & clears HttpOnly cookies (B3)
+// POST /api/auth/logout — revokes Supabase session server-side, disconnects WS sockets & clears HttpOnly cookies
 authRoutes.post('/logout', async (c) => {
+  const verified = await peekVerifiedJwt(c);
   const accessToken = getCookie(c, ACCESS_COOKIE);
   clearSessionCookies(c);
+  if (verified?.userId) {
+    await forceDisconnectUserSockets(c.env, verified.userId, 'Signed out');
+  }
   if (accessToken && c.env.SUPABASE_URL && c.env.SUPABASE_SECRET_KEY) {
     try {
       const adminDb = createAdminSupabase(c.env);

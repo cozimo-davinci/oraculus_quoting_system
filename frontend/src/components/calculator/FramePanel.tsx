@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuoteStore } from '../../app/store/quoteStore';
 import { Card } from '@/components/ui/card';
 import { Label } from '@/components/ui/label';
@@ -47,10 +47,16 @@ const brickmoldNames: Record<string, string> = {
     '3': '3" Brickmold',
 };
 
-export default function FramePanel() {
+export default function FramePanel({ isReadOnly = false }: { isReadOnly?: boolean }) {
     const config = useQuoteStore();
     const { catalog } = useActiveCatalog();
     const [glazingModal, setGlazingModal] = useState<{ isOpen: boolean; category: 1 | 2 }>({ isOpen: false, category: 1 });
+    const contentRef = useRef<HTMLDivElement>(null);
+
+    useEffect(() => {
+        const el = contentRef.current as (HTMLDivElement & { inert?: boolean }) | null;
+        if (el) el.inert = isReadOnly;
+    }, [isReadOnly]);
     const [transomTypeTab, setTransomTypeTab] = useState<'rectangular' | 'shaped'>(
         config.transomShape && config.transomShape !== 'rectangular' ? 'shaped' : 'rectangular'
     );
@@ -99,6 +105,7 @@ export default function FramePanel() {
                 ))}
             </div>
 
+            <div ref={contentRef} aria-disabled={isReadOnly} className={isReadOnly ? 'opacity-75 select-none' : undefined}>
             {/* EXTENSIONS */}
             {config.frameSubTab === 'ext' && (
                 <div className="space-y-6 animate-in fade-in">
@@ -904,6 +911,7 @@ export default function FramePanel() {
                     </div>
                 );
             })()}
+            </div>
         </div>
     );
 }

@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { FileText, Layers, Loader2, Search, Share2 } from 'lucide-react';
+import { FileText, Layers, Loader2, RefreshCw, Search, Share2 } from 'lucide-react';
 import API from '@/services/api';
 import {
   Dialog,
@@ -50,7 +50,20 @@ export function ShareQuoteDialog({
   const [grantReadAccess, setGrantReadAccess] = useState(true);
   const [includePricing, setIncludePricing] = useState(true);
 
-  const { data, isLoading } = useQuery<{ quotes: ShareableQuoteItem[] }>({
+  const resetState = () => {
+    setSearch('');
+    setSelected(null);
+    setMode('live_card');
+    setGrantReadAccess(true);
+    setIncludePricing(true);
+  };
+
+  const handleOpenChange = (next: boolean) => {
+    if (!next) resetState();
+    onOpenChange(next);
+  };
+
+  const { data, isLoading, isError, refetch } = useQuery<{ quotes: ShareableQuoteItem[] }>({
     queryKey: ['quotes', 'share-picker', search.trim()],
     queryFn: async () => {
       const { data: res } = await API.get('/quotes', {
@@ -73,11 +86,11 @@ export function ShareQuoteDialog({
       grantReadAccess: mode === 'live_card' && Boolean(selected.can_edit) && grantReadAccess,
       includePricing,
     });
-    onOpenChange(false);
+    handleOpenChange(false);
   };
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent className="sm:max-w-lg rounded-2xl">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base">
@@ -108,6 +121,13 @@ export function ShareQuoteDialog({
               <div className="flex items-center justify-center py-8 text-xs text-muted-foreground">
                 <Loader2 className="h-4 w-4 animate-spin mr-2" />
                 Loading quotes...
+              </div>
+            ) : isError ? (
+              <div className="py-8 text-center space-y-2">
+                <p className="text-xs text-destructive">Could not load quotes.</p>
+                <Button size="xs" variant="outline" onClick={() => void refetch()}>
+                  <RefreshCw className="h-3 w-3 mr-1" /> Retry
+                </Button>
               </div>
             ) : quotes.length === 0 ? (
               <div className="py-8 text-center text-xs text-muted-foreground">

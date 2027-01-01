@@ -25,7 +25,7 @@ inboxRoutes.get('/badges', async (c) => {
   const isSysAdmin = actor.role === 'sysadmin';
 
   try {
-    const [personalRes, supportRes, memberRoomsRes] = await Promise.all([
+    const [personalRes, supportRes, chatUnreadRes] = await Promise.all([
       adminDb
         .from('user_notifications')
         .select('id', { count: 'exact', head: true })
@@ -47,46 +47,18 @@ inboxRoutes.get('/badges', async (c) => {
             .eq('sender_role', 'sysadmin')
             .is('read_at', null)
             .is('deleted_at', null),
-      adminDb
-        .from('chat_room_members')
-        .select('room_id, last_read_seq, muted_until, chat_rooms!inner(last_seq, last_sender_id)')
-        .eq('user_id', actor.userId)
-        .is('left_at', null),
+      adminDb.rpc('get_chat_unread_counts', {
+        p_user_id: actor.userId,
+        p_exclude_muted: true,
+      }),
     ]);
 
     const inboxUnread = personalRes.count ?? 0;
     const supportUnread = supportRes.count ?? 0;
-
-    let chatUnread = 0;
-    const nowMs = Date.now();
-    const rooms = (memberRoomsRes.data || []) as Array<Record<string, unknown>>;
-    const roomsWithNew: Array<{ roomId: string; lastReadSeq: number }> = [];
-    for (const row of rooms) {
-      const mutedUntil = typeof row.muted_until === 'string' ? Date.parse(row.muted_until) : 0;
-      if (mutedUntil && mutedUntil > nowMs) continue;
-      const roomObj = (row.chat_rooms as Record<string, unknown> | null) || null;
-      const roomLastSeq = Number(roomObj?.last_seq || 0);
-      const memberReadSeq = Number(row.last_read_seq || 0);
-      if (roomLastSeq > memberReadSeq) {
-        roomsWithNew.push({ roomId: String(row.room_id), lastReadSeq: memberReadSeq });
-      }
-    }
-
-    if (roomsWithNew.length > 0) {
-      const counts = await Promise.all(
-        roomsWithNew.slice(0, 30).map(async (r) => {
-          const { count } = await adminDb
-            .from('chat_messages')
-            .select('id', { count: 'exact', head: true })
-            .eq('room_id', r.roomId)
-            .gt('seq', r.lastReadSeq)
-            .neq('sender_id', actor.userId)
-            .is('deleted_at', null);
-          return count ?? 0;
-        })
-      );
-      chatUnread = counts.reduce((acc, n) => acc + n, 0);
-    }
+    const chatUnread = ((chatUnreadRes.data || []) as Array<{ unread_count?: number }>).reduce(
+      (sum, row) => sum + Number(row.unread_count || 0),
+      0
+    );
 
     return c.json({
       inboxUnread,
@@ -223,12 +195,18 @@ inboxRoutes.get('/global', async (c) => {
     let query = adminDb
       .from('activity_events')
       .select('*')
-      .order('created_at', { ascending: false })
-      .limit(limit);
+      .order('created_at', { ascending: false });
 
     if (!isAdmin) {
       query = query.eq('audience', 'all');
+      const allowedList = actor.allowedSeries.filter((s) => s === 'Capri' || s === 'Amalfi');
+      if (allowedList.length > 0) {
+        query = query.or(`series_key.is.null,series_key.in.(${allowedList.join(',')})`);
+      } else {
+        query = query.is('series_key', null);
+      }
     }
+    query = query.limit(limit);
 
     const [{ data, error }, { data: stateRow }] = await Promise.all([
       query,
@@ -240,18 +218,11 @@ inboxRoutes.get('/global', async (c) => {
     ]);
     if (error) throw error;
 
-    const allowedSeriesSet = new Set<string>(actor.allowedSeries);
     const seenAtIso =
       typeof stateRow?.global_last_seen_at === 'string' ? stateRow.global_last_seen_at : null;
     const seenAtMs = seenAtIso ? Date.parse(seenAtIso) : 0;
 
-    const filtered = ((data || []) as Array<Record<string, unknown>>).filter((row) => {
-      if (isAdmin) return true;
-      const sk = typeof row.series_key === 'string' ? row.series_key : null;
-      return !sk || allowedSeriesSet.has(sk);
-    });
-
-    const items = filtered.map((e) => {
+    const items = ((data || []) as Array<Record<string, unknown>>).map((e) => {
       const createdAt = String(e.created_at);
       return {
         id: String(e.id),
@@ -264,7 +235,7 @@ inboxRoutes.get('/global', async (c) => {
         deepLink: typeof e.deep_link === 'string' ? e.deep_link : null,
         entityType: typeof e.entity_type === 'string' ? e.entity_type : null,
         entityId: typeof e.entity_id === 'string' ? e.entity_id : null,
-        isNew: seenAtMs > 0 ? Date.parse(createdAt) > seenAtMs : false,
+        isNew: seenAtMs > 0 ? Date.parse(createdAt) > seenAtMs : true,
         createdAt,
       };
     });

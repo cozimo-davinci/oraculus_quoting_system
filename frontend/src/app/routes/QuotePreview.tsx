@@ -12,6 +12,7 @@ import {
   Download,
   FileText,
   ArrowLeft,
+  Eye,
   Pencil,
   RefreshCw,
   AlertTriangle,
@@ -714,7 +715,11 @@ export default function QuotePreview() {
             onClick={() => navigate(`/calculator?quoteId=${quoteId}`)}
             className="h-8 lg:h-9 text-xs sm:text-sm"
           >
-            <Pencil className="w-3.5 h-3.5 sm:w-4 sm:h-4 mr-1.5" />
+            {hydrated && !hydrated.canEdit ? (
+              <Eye className="w-3.5 h-3.5 sm:w-4 sm:h-4 mr-1.5" />
+            ) : (
+              <Pencil className="w-3.5 h-3.5 sm:w-4 sm:h-4 mr-1.5" />
+            )}
             <span>{hydrated && !hydrated.canEdit ? 'View Read-Only' : 'Edit'}</span>
           </Button>
           <Button
@@ -741,6 +746,21 @@ export default function QuotePreview() {
         </div>
       </header>
 
+      {/* Read-only access banner for shared viewers */}
+      {hydrated && !hydrated.canEdit && (
+        <div className="bg-primary/10 border-b border-primary/25 px-3 sm:px-6 py-2 flex flex-wrap items-center justify-between gap-2 text-xs text-foreground shrink-0">
+          <span className="flex items-center gap-2">
+            <Eye className="w-3.5 h-3.5 text-primary shrink-0" />
+            <span>
+              <strong>Read-only access</strong>
+              {hydrated.accessMode === 'chat_readonly'
+                ? ` — Shared with you${hydrated.sharedByName ? ` by ${hydrated.sharedByName}` : ''} via Team Chat.`
+                : ' — You have view-only access to this quote.'}
+            </span>
+          </span>
+        </div>
+      )}
+
       {/* Price Delta Banner (stacks cleanly on mobile) */}
       {includePricing && hydrated?.catalogChanged && Math.abs(hydrated.priceDelta) >= 0.01 && (
         <div className="bg-amber-950/95 border-b border-amber-500/40 px-3 sm:px-6 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-amber-100 text-xs sm:text-sm shrink-0">
@@ -756,14 +776,16 @@ export default function QuotePreview() {
               ).
             </span>
           </div>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={() => navigate(`/calculator?quoteId=${quoteId}`)}
-            className="bg-amber-900/50 border-amber-400/60 text-amber-100 hover:bg-amber-500 hover:text-black font-semibold h-7 text-xs shrink-0 self-start sm:self-auto"
-          >
-            Review in Calculator
-          </Button>
+          {hydrated.canEdit && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => navigate(`/calculator?quoteId=${quoteId}`)}
+              className="bg-amber-900/50 border-amber-400/60 text-amber-100 hover:bg-amber-500 hover:text-black font-semibold h-7 text-xs shrink-0 self-start sm:self-auto"
+            >
+              Review in Calculator
+            </Button>
+          )}
         </div>
       )}
 

@@ -1,8 +1,10 @@
+import { useId } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Bell, Check, Loader2, Mail } from 'lucide-react';
+import { Bell, Check, Loader2, Mail, RefreshCw } from 'lucide-react';
 import { toast } from 'sonner';
 import type { NotificationPreferencesDTO } from '@sliding-doors/shared';
 import API from '@/services/api';
+import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 
 interface PrefToggleRowProps {
@@ -14,20 +16,28 @@ interface PrefToggleRowProps {
 }
 
 function PrefToggleRow({ label, description, checked, disabled, onToggle }: PrefToggleRowProps) {
+  const labelId = useId();
+  const descId = useId();
   return (
     <div className="flex items-center justify-between gap-4 py-3">
       <div className="min-w-0">
-        <div className="text-sm font-medium text-foreground">{label}</div>
-        <div className="text-xs text-muted-foreground mt-0.5">{description}</div>
+        <div id={labelId} className="text-sm font-medium text-foreground">
+          {label}
+        </div>
+        <div id={descId} className="text-xs text-muted-foreground mt-0.5">
+          {description}
+        </div>
       </div>
       <button
         type="button"
         role="switch"
         aria-checked={checked}
+        aria-labelledby={labelId}
+        aria-describedby={descId}
         disabled={disabled}
         onClick={onToggle}
         className={cn(
-          'relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors cursor-pointer disabled:opacity-50',
+          'relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors cursor-pointer disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
           checked
             ? 'border-primary bg-primary text-primary-foreground'
             : 'border-border bg-muted text-muted-foreground'
@@ -49,7 +59,7 @@ function PrefToggleRow({ label, description, checked, disabled, onToggle }: Pref
 export function NotificationSettings() {
   const queryClient = useQueryClient();
 
-  const { data, isLoading } = useQuery<{
+  const { data, isLoading, isError, refetch } = useQuery<{
     preferences: NotificationPreferencesDTO;
     emailProviderActive: boolean;
   }>({
@@ -74,11 +84,24 @@ export function NotificationSettings() {
     },
   });
 
-  if (isLoading || !data) {
+  if (isLoading) {
     return (
       <div className="flex items-center justify-center py-12 text-sm text-muted-foreground">
         <Loader2 className="h-4 w-4 animate-spin mr-2" />
         Loading notification preferences...
+      </div>
+    );
+  }
+
+  if (isError || !data) {
+    return (
+      <div className="rounded-2xl border border-destructive/30 bg-card p-8 text-center space-y-3">
+        <p className="text-sm font-semibold text-destructive">
+          Could not load your notification preferences.
+        </p>
+        <Button size="sm" variant="outline" onClick={() => void refetch()}>
+          <RefreshCw className="h-3.5 w-3.5 mr-1.5" /> Retry
+        </Button>
       </div>
     );
   }
@@ -162,12 +185,18 @@ export function NotificationSettings() {
               'shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide',
               data.emailProviderActive
                 ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
-                : 'bg-muted text-muted-foreground'
+                : 'bg-amber-500/15 text-amber-800 dark:text-amber-300'
             )}
           >
-            {data.emailProviderActive ? 'Email Active' : 'Email Outbox Ready'}
+            {data.emailProviderActive ? 'Email Active' : 'Email Delivery Pending Setup'}
           </span>
         </div>
+
+        {!data.emailProviderActive && (
+          <div className="mt-2 rounded-xl border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+            Your email rules below are saved now, and outbound email delivery will automatically begin once an email provider is connected for this workspace.
+          </div>
+        )}
 
         <div className="divide-y divide-border/70 mt-3">
           <PrefToggleRow

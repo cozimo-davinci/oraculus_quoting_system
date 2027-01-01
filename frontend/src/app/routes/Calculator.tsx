@@ -108,7 +108,6 @@ export default function Calculator() {
         accessMode: null,
         sharedByName: null,
     });
-    const panelBodyRef = useRef<HTMLDivElement>(null);
 
     const refreshPresenceRef = useRef<() => Promise<unknown>>(async () => null);
     const presenceSessionIdRef = useRef<string | null>(null);
@@ -300,19 +299,23 @@ export default function Calculator() {
         const onRevoked = (ev: Event) => {
             const detail = (ev as CustomEvent<{ quoteId?: string }>).detail;
             if (detail?.quoteId && detail.quoteId === loadedQuoteId) {
+                clearDraftBuffer(user?.id, loadedQuoteId);
+                useQuoteStore.getState().discardUnsavedChanges();
                 toast.error('Your read-only access to this quote was revoked.');
                 navigate('/chat', { replace: true });
             }
         };
         window.addEventListener(QUOTE_REVOKED_EVENT, onRevoked);
         return () => window.removeEventListener(QUOTE_REVOKED_EVENT, onRevoked);
-    }, [loadedQuoteId, navigate]);
+    }, [loadedQuoteId, navigate, user?.id]);
 
-    // Enforce native inert attribute on panel body so keyboard focus & shortcuts cannot bypass lock
+    // Close any edit-only modals if the user loses edit permission or becomes locked
     useEffect(() => {
-        const el = panelBodyRef.current as (HTMLDivElement & { inert?: boolean }) | null;
-        if (el) {
-            el.inert = !effectiveCanEdit;
+        if (!effectiveCanEdit) {
+            setIsGlobalOptionsOpen(false);
+            setIsSeriesModalOpen(false);
+            setIsRemovalOpen(false);
+            setIsAiDrawerOpen(false);
         }
     }, [effectiveCanEdit]);
 
@@ -325,6 +328,13 @@ export default function Calculator() {
         pendingSaveRef.current = null;
         idempotencyKeyRef.current = null;
         setRecoveryModal(null);
+        setPriceDeltaBanner(null);
+        setIsGlobalOptionsOpen(false);
+        setIsSeriesModalOpen(false);
+        setIsRemovalOpen(false);
+        setIsAiDrawerOpen(false);
+        setIsReassignOpen(false);
+        setIsManageSharesOpen(false);
         setOwnershipLoaded(false);
 
         if (!loadedQuoteId) {
@@ -849,17 +859,31 @@ export default function Calculator() {
                 isAiDrawerOpen={isAiDrawerOpen}
                 onTogglePrice={() => setIsPriceOpen((o) => !o)}
                 onToggleCustomer={() => setIsCustomerOpen((o) => !o)}
-                onToggleAiDrawer={() => setIsAiDrawerOpen((o) => !o)}
+                onToggleAiDrawer={() => {
+                    if (effectiveCanEdit) setIsAiDrawerOpen((o) => !o);
+                }}
                 onSave={handleSaveQuote}
-                onOpenGlobalOptions={() => setIsGlobalOptionsOpen(true)}
+                onOpenGlobalOptions={() => {
+                    if (effectiveCanEdit) setIsGlobalOptionsOpen(true);
+                }}
                 onOpenPdfSheet={() => setIsPdfSheetOpen(true)}
                 onOpenNewQuote={() => setIsNewQuoteOpen(true)}
-                onDuplicateQuote={() => void handleDuplicateQuote()}
-                onOpenReassign={() => setIsReassignOpen(true)}
-                onOpenManageShares={() => setIsManageSharesOpen(true)}
+                onDuplicateQuote={() => {
+                    if (ownership.canEdit) void handleDuplicateQuote();
+                }}
+                onOpenReassign={() => {
+                    if (ownership.canEdit) setIsReassignOpen(true);
+                }}
+                onOpenManageShares={() => {
+                    if (ownership.canEdit) setIsManageSharesOpen(true);
+                }}
                 onOpenPreviousQuotes={() => setIsPreviousQuotesOpen(true)}
-                onOpenSeriesModal={() => setIsSeriesModalOpen(true)}
-                onOpenRemovalModal={() => setIsRemovalOpen(true)}
+                onOpenSeriesModal={() => {
+                    if (effectiveCanEdit) setIsSeriesModalOpen(true);
+                }}
+                onOpenRemovalModal={() => {
+                    if (effectiveCanEdit) setIsRemovalOpen(true);
+                }}
                 onOpenHistoryModal={() => setIsHistoryOpen(true)}
                 onResetActiveDoor={() => {
                     if (effectiveCanEdit) config.resetConfig();
@@ -973,16 +997,10 @@ export default function Calculator() {
                             </button>
                         </div>
 
-                        <div
-                            ref={panelBodyRef}
-                            aria-disabled={!effectiveCanEdit}
-                            className={`p-3.5 sm:p-5 bg-card text-foreground transition-opacity ${
-                                effectiveCanEdit ? '' : 'opacity-75 select-none'
-                            }`}
-                        >
-                            {config.activeTab === 'config' && <ConfigPanel />}
-                            {config.activeTab === 'frame' && <FramePanel />}
-                            {config.activeTab === 'accessories' && <AccessoriesPanel />}
+                        <div className="p-3.5 sm:p-5 bg-card text-foreground">
+                            {config.activeTab === 'config' && <ConfigPanel isReadOnly={!effectiveCanEdit} />}
+                            {config.activeTab === 'frame' && <FramePanel isReadOnly={!effectiveCanEdit} />}
+                            {config.activeTab === 'accessories' && <AccessoriesPanel isReadOnly={!effectiveCanEdit} />}
                         </div>
                     </div>
                 </section>
@@ -1009,7 +1027,9 @@ export default function Calculator() {
                 onSave={handleSaveQuote}
                 isSavingExternal={isSaving}
                 onAddTab={captureAndAddTab}
-                onOpenGlobalOptions={() => setIsGlobalOptionsOpen(true)}
+                onOpenGlobalOptions={() => {
+                    if (effectiveCanEdit) setIsGlobalOptionsOpen(true);
+                }}
             />
 
             {/* Embedded Quote-Scoped AI Assistant Drawer */}

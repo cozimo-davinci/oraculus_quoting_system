@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Loader2, ShieldAlert, Trash2, Users, User } from 'lucide-react';
+import { Loader2, RefreshCw, ShieldAlert, Trash2, Users, User } from 'lucide-react';
 import { toast } from 'sonner';
 import API from '@/services/api';
 import {
@@ -37,8 +37,9 @@ export function ManageQuoteSharesDialog({
 }: ManageQuoteSharesDialogProps) {
   const queryClient = useQueryClient();
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
 
-  const { data, isLoading } = useQuery<{ shares: QuoteShareRecord[] }>({
+  const { data, isLoading, isError, refetch } = useQuery<{ shares: QuoteShareRecord[] }>({
     queryKey: ['quote', 'shares', quoteId],
     queryFn: async () => {
       const { data: res } = await API.get(`/quotes/${quoteId}/shares`);
@@ -53,6 +54,7 @@ export function ManageQuoteSharesDialog({
       await API.delete(`/quotes/${quoteId}/shares/${shareId}`);
     },
     onSuccess: () => {
+      setConfirmRevokeId(null);
       toast.success('Read-only access revoked immediately.');
       void queryClient.invalidateQueries({ queryKey: ['quote', 'shares', quoteId] });
       void queryClient.invalidateQueries({ queryKey: ['chat'] });
@@ -67,7 +69,13 @@ export function ManageQuoteSharesDialog({
   const shares = data?.shares ?? [];
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        if (!next) setConfirmRevokeId(null);
+        onOpenChange(next);
+      }}
+    >
       <DialogContent className="sm:max-w-md rounded-2xl">
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2 text-base">
@@ -84,6 +92,13 @@ export function ManageQuoteSharesDialog({
           <div className="flex items-center justify-center py-8 text-muted-foreground">
             <Loader2 className="h-5 w-5 animate-spin mr-2" />
             Loading shares...
+          </div>
+        ) : isError ? (
+          <div className="py-8 text-center space-y-2.5">
+            <p className="text-xs text-destructive">Failed to load active shares.</p>
+            <Button size="sm" variant="outline" onClick={() => void refetch()}>
+              <RefreshCw className="h-3.5 w-3.5 mr-1.5" /> Retry
+            </Button>
           </div>
         ) : shares.length === 0 ? (
           <div className="rounded-xl border border-dashed border-border bg-muted/30 p-6 text-center text-sm text-muted-foreground">
@@ -114,22 +129,41 @@ export function ManageQuoteSharesDialog({
                     </div>
                   </div>
                 </div>
-                <Button
-                  size="sm"
-                  variant="destructive"
-                  disabled={revokingId === s.id}
-                  onClick={() => revokeMutation.mutate(s.id)}
-                  className="shrink-0 h-8 px-2.5 text-xs"
-                >
-                  {revokingId === s.id ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <>
-                      <Trash2 className="h-3.5 w-3.5 mr-1" />
-                      Revoke
-                    </>
-                  )}
-                </Button>
+                {confirmRevokeId === s.id ? (
+                  <div className="flex items-center gap-1 shrink-0">
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      disabled={revokingId === s.id}
+                      onClick={() => setConfirmRevokeId(null)}
+                    >
+                      Cancel
+                    </Button>
+                    <Button
+                      size="xs"
+                      variant="destructive"
+                      disabled={revokingId === s.id}
+                      onClick={() => revokeMutation.mutate(s.id)}
+                    >
+                      {revokingId === s.id ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        'Confirm'
+                      )}
+                    </Button>
+                  </div>
+                ) : (
+                  <Button
+                    size="sm"
+                    variant="destructive"
+                    disabled={revokingId === s.id}
+                    onClick={() => setConfirmRevokeId(s.id)}
+                    className="shrink-0 h-8 px-2.5 text-xs"
+                  >
+                    <Trash2 className="h-3.5 w-3.5 mr-1" />
+                    Revoke
+                  </Button>
+                )}
               </div>
             ))}
           </div>

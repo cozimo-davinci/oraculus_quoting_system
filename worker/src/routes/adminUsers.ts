@@ -311,9 +311,14 @@ adminUserRoutes.put('/:id', async (c) => {
 
       const actorName = extractFirstName(actor.fullName, actor.email, actor.role);
       const changes: string[] = [];
-      if (role && role !== targetExistingRole) changes.push(`Role → ${role}`);
+      const roleChanged = Boolean(role && role !== targetExistingRole);
+      if (roleChanged) changes.push(`Role → ${role}`);
       if (allowedSeries) changes.push(`Series → ${normalizeAllowedSeries(allowedSeries).join(', ')}`);
       if (changes.length > 0) {
+        // Force-disconnect sockets on role change so DO role attachment refreshes immediately
+        if (roleChanged) {
+          await forceDisconnectUserSockets(c.env, id, 'Account role updated');
+        }
         await Promise.all([
           pushRealtimeEvent(c.env, { userIds: [id] }, { type: 'session_policy_changed' }),
           emitPersonalNotification(c.env, {

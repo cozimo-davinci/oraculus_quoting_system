@@ -118,7 +118,7 @@ export function extractFirstName(fullName: string | null | undefined, email?: st
 export function arrayBufferToBase64(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
   const parts: string[] = [];
-  const step = 49_152; // 48 KiB (multiple of 3)
+  const step = 49_152;
   for (let offset = 0; offset < bytes.length; offset += step) {
     const end = Math.min(bytes.length, offset + step);
     let chunk = '';
@@ -143,9 +143,64 @@ export function arrayBufferToBase64(buf: ArrayBuffer): string {
   return parts.join('');
 }
 
+export interface ParsedByteRange {
+  start: number;
+  end: number;
+  length: number;
+}
+
 /**
- * Verifies the leading magic bytes of an uploaded object against its declared MIME type
- * to block disguised HTML/SVG/executables and spoofed media.
+ * Parses a single RFC 9110 HTTP byte range (`bytes=start-end`, `bytes=start-`, `bytes=-suffix`)
+ * against an authoritative object byte size. Returns `null` when unsatisfiable or malformed (-> 416).
+ */
+export function parseSingleByteRange(rangeHeader: string, totalSize: number): ParsedByteRange | null {
+  if (!Number.isFinite(totalSize) || totalSize <= 0) return null;
+  const trimmed = rangeHeader.trim();
+  const match = /^bytes=(\d*)-(\d*)$/i.exec(trimmed);
+  if (!match) return null;
+
+  const [, rawStart, rawEnd] = match;
+  if (!rawStart && !rawEnd) return null;
+
+  if (!rawStart && rawEnd) {
+    // Suffix range: last N bytes
+    const suffix = Number(rawEnd);
+    if (!Number.isSafeInteger(suffix) || suffix <= 0) return null;
+    const len = Math.min(suffix, totalSize);
+    const start = totalSize - len;
+    return { start, end: totalSize - 1, length: len };
+  }
+
+  const start = Number(rawStart);
+  if (!Number.isSafeInteger(start) || start < 0 || start >= totalSize) return null;
+
+  const end = rawEnd ? Math.min(Number(rawEnd), totalSize - 1) : totalSize - 1;
+  if (!Number.isSafeInteger(end) || end < start) return null;
+
+  return { start, end, length: end - start + 1 };
+}
+
+/**
+ * Wraps a ReadableStream and aborts immediately if streamed bytes exceed `maxBytes`
+ * (closes Transfer-Encoding: chunked upload size bypasses).
+ */
+export function createByteLimitStream(maxBytes: number): TransformStream<Uint8Array, Uint8Array> {
+  let seen = 0;
+  return new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      seen += chunk.byteLength;
+      if (seen > maxBytes) {
+        controller.error(new Error('PAYLOAD_TOO_LARGE'));
+        return;
+      }
+      controller.enqueue(chunk);
+    },
+  });
+}
+
+/**
+ * Verifies the leading bytes of an uploaded object against its declared MIME type
+ * (inspects up to 4 KiB for text/CSV/JSON, strips UTF-8 BOM, and blocks disguised HTML/SVG/scripts/NUL bytes).
  */
 export function verifyAttachmentMagicBytes(mimeType: string, header: Uint8Array): boolean {
   if (header.length === 0) return false;
@@ -191,13 +246,35 @@ export function verifyAttachmentMagicBytes(mimeType: string, header: Uint8Array)
     case 'text/csv':
     case 'text/plain':
     case 'application/json': {
-      // Reject binary NUL bytes and disguised HTML/SVG payloads
-      for (let i = 0; i < header.length; i++) {
-        if (header[i] === 0x00) return false;
+      // Strip optional UTF-8 BOM (EF BB BF)
+      const slice =
+        header.length >= 3 && header[0] === 0xef && header[1] === 0xbb && header[2] === 0xbf
+          ? header.subarray(3)
+          : header;
+      for (let i = 0; i < slice.length; i++) {
+        const b = slice[i];
+        // Reject NUL and non-whitespace ASCII control bytes
+        if (b === 0x00 || (b < 0x20 && b !== 0x09 && b !== 0x0a && b !== 0x0d)) {
+          return false;
+        }
       }
-      const prefix = new TextDecoder('utf-8').decode(header).trimStart().toLowerCase();
-      if (prefix.startsWith('<!doctype html') || prefix.startsWith('<html') || prefix.startsWith('<svg') || prefix.startsWith('<script')) {
+      const decoded = new TextDecoder('utf-8').decode(slice).trimStart().toLowerCase();
+      const withoutLeadingComments = decoded.replace(/^(?:<!--[\s\S]*?-->\s*)+/, '');
+      if (
+        withoutLeadingComments.startsWith('<!doctype') ||
+        withoutLeadingComments.startsWith('<html') ||
+        withoutLeadingComments.startsWith('<svg') ||
+        withoutLeadingComments.startsWith('<script') ||
+        withoutLeadingComments.startsWith('<?xml') ||
+        /<(?:script|svg|iframe|object|embed)\b/.test(withoutLeadingComments)
+      ) {
         return false;
+      }
+      if (mimeType === 'application/json') {
+        const first = withoutLeadingComments.charAt(0);
+        if (first !== '{' && first !== '[' && first !== '"' && !/^[0-9tfn-]/.test(first)) {
+          return false;
+        }
       }
       return true;
     }

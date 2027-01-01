@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { useDebounce } from 'use-debounce';
 import {
+  ArrowDown,
   ArrowLeft,
   Bell,
   BellOff,
@@ -12,10 +14,13 @@ import {
   MessageSquarePlus,
   Mic,
   Paperclip,
+  RefreshCw,
   Search,
   Send,
   Share2,
   Square,
+  Trash2,
+  Upload,
   Users,
   X,
 } from 'lucide-react';
@@ -27,10 +32,21 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { getDefaultPreferredLanguage } from '@/constants/languages';
 import {
   CHAT_FILE_ACCEPT,
+  deletePendingChatAttachment,
   uploadChatAttachment,
   type UploadedChatAttachment,
 } from '@/lib/chatUpload';
 import { Button } from '@/components/ui/button';
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from '@/components/ui/alert-dialog';
 import {
   Dialog,
   DialogContent,
@@ -47,6 +63,7 @@ import {
   ShareQuoteDialog,
   type SelectedQuoteSharePayload,
 } from '@/components/messaging/ShareQuoteDialog';
+import { ManageQuoteSharesDialog } from '@/components/messaging/ManageQuoteSharesDialog';
 import { cn } from '@/lib/utils';
 import {
   GroupInfoDialog,
@@ -74,9 +91,48 @@ function formatShortTime(iso: string): string {
   return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
 
+function formatDuration(sec: number): string {
+  const m = Math.floor(sec / 60);
+  const s = sec % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+/**
+ * Tracks mobile soft-keyboard shrinkage via `window.visualViewport` so the composer
+ * stays above the iOS/Android keyboard instead of being hidden underneath it.
+ */
+function useVisualViewportHeight(enabled: boolean): number | null {
+  const [height, setHeight] = useState<number | null>(null);
+
+  useEffect(() => {
+    if (!enabled || typeof window === 'undefined' || !window.visualViewport) {
+      return;
+    }
+    const vv = window.visualViewport;
+    const sync = () => {
+      // Only override CSS height when the virtual keyboard noticeably shrinks the viewport
+      if (vv.height < window.innerHeight - 90) {
+        setHeight(Math.max(320, Math.floor(vv.height - 80)));
+      } else {
+        setHeight(null);
+      }
+    };
+    vv.addEventListener('resize', sync);
+    vv.addEventListener('scroll', sync);
+    sync();
+    return () => {
+      vv.removeEventListener('resize', sync);
+      vv.removeEventListener('scroll', sync);
+    };
+  }, [enabled]);
+
+  return enabled ? height : null;
+}
+
 export default function TeamChatPage() {
   const { user } = useAuth();
   const isMobile = useIsMobile();
+  const mobileViewportHeight = useVisualViewportHeight(isMobile);
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const { channelId } = useParams<{ channelId?: string }>();
@@ -86,25 +142,43 @@ export default function TeamChatPage() {
   const [roomFilter, setRoomFilter] = useState('');
   const [inChatSearchOpen, setInChatSearchOpen] = useState(false);
   const [inChatSearch, setInChatSearch] = useState('');
+  const [debouncedInChatSearch] = useDebounce(inChatSearch, 300);
   const [newDmOpen, setNewDmOpen] = useState(false);
   const [newGroupOpen, setNewGroupOpen] = useState(false);
   const [groupInfoOpen, setGroupInfoOpen] = useState(false);
   const [sharedMediaOpen, setSharedMediaOpen] = useState(false);
   const [shareQuoteOpen, setShareQuoteOpen] = useState(false);
+  const [manageSharesTarget, setManageSharesTarget] = useState<{
+    quoteId: string;
+    quoteName: string | null;
+  } | null>(null);
 
   const [composerText, setComposerText] = useState('');
   const [replyTo, setReplyTo] = useState<ChatMessageItem | null>(null);
   const [editingMsg, setEditingMsg] = useState<ChatMessageItem | null>(null);
+  const [deleteConfirmMsg, setDeleteConfirmMsg] = useState<ChatMessageItem | null>(null);
   const [pendingAttachments, setPendingAttachments] = useState<UploadedChatAttachment[]>([]);
   const [pendingQuoteShare, setPendingQuoteShare] = useState<SelectedQuoteSharePayload | null>(null);
   const [mentionedIds, setMentionedIds] = useState<string[]>([]);
+  const [mentionActiveIdx, setMentionActiveIdx] = useState(0);
   const [isUploading, setIsUploading] = useState(false);
+  const [isDraggingFile, setIsDraggingFile] = useState(false);
+
+  // Older paginated messages prepended before the latest 60-message window
+  const [olderMessages, setOlderMessages] = useState<ChatMessageItem[]>([]);
+  const [olderHasMore, setOlderHasMore] = useState<boolean | null>(null);
+  const [isLoadingOlder, setIsLoadingOlder] = useState(false);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
 
   // Voice recording state
   const [isRecording, setIsRecording] = useState(false);
+  const [recordingElapsedSec, setRecordingElapsedSec] = useState(0);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordingStreamRef = useRef<MediaStream | null>(null);
   const recordingChunksRef = useRef<Blob[]>([]);
   const recordingStartedAtRef = useRef<number>(0);
+  const recordingTimerRef = useRef<number | null>(null);
+  const discardRecordingRef = useRef<boolean>(false);
 
   // Top-level translation & preview modals
   const [translations, setTranslations] = useState<Record<string, ChatMessageTranslationState>>({});
@@ -118,7 +192,18 @@ export default function TeamChatPage() {
   const [highlightedMsgId, setHighlightedMsgId] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const highlightTimerRef = useRef<number | null>(null);
+  const isNearBottomRef = useRef<boolean>(true);
+  const hasInitialScrolledRoomRef = useRef<string | null>(null);
+  const pendingAttachmentsRef = useRef<UploadedChatAttachment[]>([]);
+  const dragDepthRef = useRef<number>(0);
+
+  useEffect(() => {
+    pendingAttachmentsRef.current = pendingAttachments;
+  }, [pendingAttachments]);
 
   const preferredLangCode = getDefaultPreferredLanguage(user?.preferredLanguage);
   const canDeleteAny = hasRoleAtLeast(user?.role, 'admin');
@@ -152,6 +237,97 @@ export default function TeamChatPage() {
     [rooms, activeRoomId]
   );
 
+  // Stop & discard any active voice recording cleanly
+  const stopAndDiscardRecording = useCallback(() => {
+    discardRecordingRef.current = true;
+    if (recordingTimerRef.current !== null) {
+      window.clearInterval(recordingTimerRef.current);
+      recordingTimerRef.current = null;
+    }
+    const rec = mediaRecorderRef.current;
+    mediaRecorderRef.current = null;
+    if (rec && rec.state !== 'inactive') {
+      try {
+        rec.stop();
+      } catch {
+        // ignore
+      }
+    }
+    const stream = recordingStreamRef.current;
+    recordingStreamRef.current = null;
+    if (stream) {
+      stream.getTracks().forEach((t) => t.stop());
+    }
+    setIsRecording(false);
+    setRecordingElapsedSec(0);
+  }, []);
+
+  // Clean up composer, pending uploads, pagination, and active mic on room switch
+  const prevRoomIdRef = useRef<string | null>(activeRoomId);
+  useEffect(() => {
+    if (prevRoomIdRef.current === activeRoomId) return;
+    prevRoomIdRef.current = activeRoomId;
+
+    const orphaned = pendingAttachmentsRef.current;
+    if (orphaned.length > 0) {
+      orphaned.forEach((att) => {
+        if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
+        void deletePendingChatAttachment(att.id);
+      });
+    }
+    stopAndDiscardRecording();
+    isNearBottomRef.current = true;
+    hasInitialScrolledRoomRef.current = null;
+    dragDepthRef.current = 0;
+
+    // Reset room-scoped draft UI cleanly
+    setComposerText('');
+    setReplyTo(null);
+    setEditingMsg(null);
+    setDeleteConfirmMsg(null);
+    setPendingAttachments([]);
+    setPendingQuoteShare(null);
+    setMentionedIds([]);
+    setMentionActiveIdx(0);
+    setInChatSearch('');
+    setInChatSearchOpen(false);
+    setOlderMessages([]);
+    setOlderHasMore(null);
+    setShowJumpToLatest(false);
+    setIsDraggingFile(false);
+    if (textareaRef.current) {
+      textareaRef.current.style.height = 'auto';
+    }
+  }, [activeRoomId, stopAndDiscardRecording]);
+
+  // Unmount cleanup (timers, mic stream, blob URLs)
+  useEffect(() => {
+    return () => {
+      if (highlightTimerRef.current !== null) {
+        window.clearTimeout(highlightTimerRef.current);
+      }
+      if (recordingTimerRef.current !== null) {
+        window.clearInterval(recordingTimerRef.current);
+      }
+      const rec = mediaRecorderRef.current;
+      if (rec && rec.state !== 'inactive') {
+        discardRecordingRef.current = true;
+        try {
+          rec.stop();
+        } catch {
+          // ignore
+        }
+      }
+      const stream = recordingStreamRef.current;
+      if (stream) {
+        stream.getTracks().forEach((t) => t.stop());
+      }
+      pendingAttachmentsRef.current.forEach((att) => {
+        if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
+      });
+    };
+  }, []);
+
   // 2. Active Room Detail & Messages (focused 4s poll fallback; pushed instantaneously by WorkspaceRealtimeHub)
   const roomDetailQuery = useQuery<ChatRoomDetail>({
     queryKey: ['chat', 'room', activeRoomId],
@@ -163,13 +339,14 @@ export default function TeamChatPage() {
     staleTime: 30_000,
   });
 
+  const activeSearchTerm = debouncedInChatSearch.trim();
   const messagesQuery = useQuery<{ messages: ChatMessageItem[]; hasMore: boolean; lastSeq: number }>({
-    queryKey: ['chat', 'messages', activeRoomId, inChatSearch.trim()],
+    queryKey: ['chat', 'messages', activeRoomId, activeSearchTerm],
     queryFn: async () => {
       const { data } = await API.get(`/chat/rooms/${activeRoomId}/messages`, {
         params: {
           limit: 60,
-          q: inChatSearch.trim() || undefined,
+          q: activeSearchTerm || undefined,
         },
       });
       return data;
@@ -179,9 +356,62 @@ export default function TeamChatPage() {
     refetchIntervalInBackground: false,
   });
 
-  const messages = useMemo(() => messagesQuery.data?.messages ?? [], [messagesQuery.data?.messages]);
+  const latestMessages = useMemo(
+    () => messagesQuery.data?.messages ?? [],
+    [messagesQuery.data?.messages]
+  );
 
-  // Mark room read whenever latest seq advances while viewing it
+  // Merge paginated older messages with the live latest window (when not filtering by search)
+  const messages = useMemo(() => {
+    if (activeSearchTerm || olderMessages.length === 0) return latestMessages;
+    const byId = new Map<string, ChatMessageItem>();
+    for (const m of olderMessages) byId.set(m.id, m);
+    for (const m of latestMessages) byId.set(m.id, m);
+    return Array.from(byId.values()).sort((a, b) => a.seq - b.seq);
+  }, [activeSearchTerm, olderMessages, latestMessages]);
+
+  const canLoadOlder =
+    !activeSearchTerm &&
+    Boolean(olderHasMore ?? messagesQuery.data?.hasMore) &&
+    messages.length > 0;
+
+  const handleLoadOlderMessages = async () => {
+    if (!activeRoomId || isLoadingOlder || messages.length === 0) return;
+    const earliestSeq = messages[0].seq;
+    const container = messagesContainerRef.current;
+    const prevScrollHeight = container?.scrollHeight ?? 0;
+    const prevScrollTop = container?.scrollTop ?? 0;
+
+    setIsLoadingOlder(true);
+    try {
+      const { data } = await API.get<{ messages: ChatMessageItem[]; hasMore: boolean }>(
+        `/chat/rooms/${activeRoomId}/messages`,
+        { params: { limit: 60, beforeSeq: earliestSeq } }
+      );
+      const fetched = data.messages ?? [];
+      setOlderMessages((prev) => {
+        const map = new Map<string, ChatMessageItem>();
+        for (const m of fetched) map.set(m.id, m);
+        for (const m of prev) map.set(m.id, m);
+        return Array.from(map.values()).sort((a, b) => a.seq - b.seq);
+      });
+      setOlderHasMore(Boolean(data.hasMore));
+
+      // Preserve visual scroll offset after prepending older messages
+      window.requestAnimationFrame(() => {
+        const el = messagesContainerRef.current;
+        if (el) {
+          el.scrollTop = el.scrollHeight - prevScrollHeight + prevScrollTop;
+        }
+      });
+    } catch {
+      toast.error('Failed to load older messages');
+    } finally {
+      setIsLoadingOlder(false);
+    }
+  };
+
+  // Mark room read whenever latest seq advances while viewing it (rolls back on failure)
   const lastMarkedSeqRef = useRef<string>('');
   useEffect(() => {
     if (!activeRoomId || !messagesQuery.data?.lastSeq) return;
@@ -195,33 +425,78 @@ export default function TeamChatPage() {
         void queryClient.invalidateQueries({ queryKey: ['chat', 'rooms'] });
         void queryClient.invalidateQueries({ queryKey: ['nav', 'badges'] });
       })
-      .catch(() => {});
+      .catch(() => {
+        if (lastMarkedSeqRef.current === key) {
+          lastMarkedSeqRef.current = '';
+        }
+      });
   }, [activeRoomId, messagesQuery.data?.lastSeq, queryClient]);
 
-  // Auto-scroll to bottom on new messages unless deep-linking to a specific message
+  // Highlight helper using a persistent ref so URL param cleanup never cancels the highlight
+  const triggerMessageHighlight = useCallback((messageId: string) => {
+    if (highlightTimerRef.current !== null) {
+      window.clearTimeout(highlightTimerRef.current);
+    }
+    setHighlightedMsgId(messageId);
+    highlightTimerRef.current = window.setTimeout(() => {
+      highlightTimerRef.current = null;
+      setHighlightedMsgId(null);
+    }, 2500);
+  }, []);
+
+  // Deep-link ?msg= scroll & smart bottom auto-scroll (never steals scroll when reading history)
+  const latestMessageId = messages.length > 0 ? messages[messages.length - 1].id : null;
   useEffect(() => {
-    if (!messages.length) return;
+    if (!messages.length || !activeRoomId) return;
     if (targetMsgParam) {
       const targetEl = document.getElementById(`chat-msg-${targetMsgParam}`);
       if (targetEl) {
+        hasInitialScrolledRoomRef.current = activeRoomId;
         targetEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-        setHighlightedMsgId(targetMsgParam);
-        const timer = window.setTimeout(() => setHighlightedMsgId(null), 2500);
+        triggerMessageHighlight(targetMsgParam);
         const next = new URLSearchParams(searchParams);
         next.delete('msg');
         setSearchParams(next, { replace: true });
-        return () => window.clearTimeout(timer);
       }
-    } else {
+      return;
+    }
+
+    const isFirstScrollForRoom = hasInitialScrolledRoomRef.current !== activeRoomId;
+    if (isFirstScrollForRoom) {
+      hasInitialScrolledRoomRef.current = activeRoomId;
+      isNearBottomRef.current = true;
+      messagesEndRef.current?.scrollIntoView({ behavior: 'auto' });
+      return;
+    }
+
+    if (isNearBottomRef.current) {
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [messages.length, activeRoomId, targetMsgParam, searchParams, setSearchParams]);
+  }, [
+    latestMessageId,
+    messages.length,
+    activeRoomId,
+    targetMsgParam,
+    searchParams,
+    setSearchParams,
+    triggerMessageHighlight,
+  ]);
 
-  // @mention autocomplete derived cleanly from composer text
+  const handleFeedScroll = () => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    const nearBottom = distanceFromBottom < 140;
+    isNearBottomRef.current = nearBottom;
+    setShowJumpToLatest(!nearBottom && messages.length > 8);
+  };
+
+  // @mention autocomplete derived cleanly from composer text (disabled while editing a message)
   const mentionQuery = useMemo(() => {
+    if (editingMsg) return null;
     const match = composerText.match(/(?:^|\s)@([A-Za-z0-9._-]{0,30})$/);
     return match ? match[1].toLowerCase() : null;
-  }, [composerText]);
+  }, [composerText, editingMsg]);
 
   const mentionCandidates = useMemo(() => {
     if (mentionQuery === null) return [];
@@ -239,24 +514,49 @@ export default function TeamChatPage() {
       .slice(0, 6);
   }, [mentionQuery, roomDetailQuery.data?.members, user?.id]);
 
+  const safeMentionIdx =
+    mentionCandidates.length > 0 ? Math.min(mentionActiveIdx, mentionCandidates.length - 1) : 0;
+
   const insertMention = (member: { userId: string; firstName: string }) => {
     setComposerText((prev) => prev.replace(/(^|\s)@[A-Za-z0-9._-]*$/, `$1@${member.firstName} `));
     setMentionedIds((prev) => (prev.includes(member.userId) ? prev : [...prev, member.userId]));
+    setMentionActiveIdx(0);
+    textareaRef.current?.focus();
   };
+
+  // Auto-grow composer textarea
+  const adjustTextareaHeight = useCallback(() => {
+    const el = textareaRef.current;
+    if (!el) return;
+    el.style.height = 'auto';
+    el.style.height = `${Math.min(el.scrollHeight, 128)}px`;
+  }, []);
 
   // Send / Edit / Delete / Mute mutations
   const sendMutation = useMutation({
     mutationFn: async () => {
       if (!activeRoomId) return;
+      const trimmed = composerText.trim();
       if (editingMsg) {
-        await API.patch(`/chat/messages/${editingMsg.id}`, { body: composerText.trim() });
+        await API.patch(`/chat/messages/${editingMsg.id}`, { body: trimmed });
         return;
       }
+
+      // Prune mentionedIds to only users whose @firstName token is still present in the message
+      const roomMembers = roomDetailQuery.data?.members ?? [];
+      const memberById = new Map(roomMembers.map((m) => [m.userId, m]));
+      const activeMentionIds = mentionedIds.filter((uid) => {
+        const m = memberById.get(uid);
+        if (!m) return false;
+        const escaped = m.firstName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`(?:^|\\s)@${escaped}(?=$|\\s|[.,!?;:])`, 'i').test(trimmed);
+      });
+
       await API.post(`/chat/rooms/${activeRoomId}/messages`, {
-        body: composerText.trim(),
+        body: trimmed,
         replyToId: replyTo?.id ?? null,
         attachmentIds: pendingAttachments.map((a) => a.id),
-        mentionedUserIds: mentionedIds,
+        mentionedUserIds: activeMentionIds,
         quoteShare: pendingQuoteShare
           ? {
               quoteId: pendingQuoteShare.quoteId,
@@ -279,6 +579,11 @@ export default function TeamChatPage() {
       });
       setPendingQuoteShare(null);
       setMentionedIds([]);
+      setMentionActiveIdx(0);
+      if (textareaRef.current) {
+        textareaRef.current.style.height = 'auto';
+      }
+      isNearBottomRef.current = true;
       void queryClient.invalidateQueries({ queryKey: ['chat', 'messages', activeRoomId] });
       void queryClient.invalidateQueries({ queryKey: ['chat', 'rooms'] });
     },
@@ -293,6 +598,7 @@ export default function TeamChatPage() {
       await API.delete(`/chat/messages/${messageId}`);
     },
     onSuccess: () => {
+      setDeleteConfirmMsg(null);
       void queryClient.invalidateQueries({ queryKey: ['chat', 'messages', activeRoomId] });
       void queryClient.invalidateQueries({ queryKey: ['chat', 'rooms'] });
     },
@@ -312,11 +618,21 @@ export default function TeamChatPage() {
     },
   });
 
-  // File uploads
-  const handleFilesSelected = async (fileList: FileList | null) => {
-    if (!fileList || !activeRoomId) return;
-    const files = Array.from(fileList).slice(0, Math.max(0, 6 - pendingAttachments.length));
-    if (files.length === 0) return;
+  // File uploads (picker, paste, drag-and-drop)
+  const handleFilesSelected = async (fileList: FileList | File[] | null) => {
+    if (!fileList || !activeRoomId || editingMsg) return;
+    const allFiles = Array.from(fileList);
+    if (allFiles.length === 0) return;
+
+    const remainingSlots = Math.max(0, 6 - pendingAttachmentsRef.current.length);
+    if (remainingSlots === 0) {
+      toast.warning('Maximum 6 attachments per message.');
+      return;
+    }
+    if (allFiles.length > remainingSlots) {
+      toast.warning(`Maximum 6 attachments per message — uploading first ${remainingSlots}.`);
+    }
+    const files = allFiles.slice(0, remainingSlots);
 
     setIsUploading(true);
     try {
@@ -332,12 +648,11 @@ export default function TeamChatPage() {
     }
   };
 
-  // Voice recording
-  const toggleVoiceRecording = async () => {
-    if (!activeRoomId) return;
-    if (isRecording && mediaRecorderRef.current) {
-      mediaRecorderRef.current.stop();
-      setIsRecording(false);
+  // Voice recording with live elapsed timer + Cancel / Stop & Attach
+  const startVoiceRecording = async () => {
+    if (!activeRoomId || isRecording || isUploading || editingMsg) return;
+    if (pendingAttachmentsRef.current.length >= 6) {
+      toast.warning('Maximum 6 attachments per message.');
       return;
     }
     try {
@@ -346,13 +661,33 @@ export default function TeamChatPage() {
       const recorder = new MediaRecorder(stream, { mimeType });
       recordingChunksRef.current = [];
       recordingStartedAtRef.current = Date.now();
+      discardRecordingRef.current = false;
+      recordingStreamRef.current = stream;
 
       recorder.ondataavailable = (ev) => {
         if (ev.data.size > 0) recordingChunksRef.current.push(ev.data);
       };
       recorder.onstop = async () => {
+        if (recordingTimerRef.current !== null) {
+          window.clearInterval(recordingTimerRef.current);
+          recordingTimerRef.current = null;
+        }
         stream.getTracks().forEach((t) => t.stop());
+        if (recordingStreamRef.current === stream) {
+          recordingStreamRef.current = null;
+        }
+        setIsRecording(false);
+        setRecordingElapsedSec(0);
+
+        if (discardRecordingRef.current) {
+          recordingChunksRef.current = [];
+          return;
+        }
+
         const blob = new Blob(recordingChunksRef.current, { type: mimeType });
+        recordingChunksRef.current = [];
+        if (blob.size === 0) return;
+
         const durationSec = Math.max(1, Math.round((Date.now() - recordingStartedAtRef.current) / 1000));
         const ext = mimeType.includes('mp4') ? 'm4a' : 'webm';
         const voiceFile = new File([blob], `voice-${Date.now()}.${ext}`, { type: mimeType });
@@ -370,9 +705,19 @@ export default function TeamChatPage() {
       mediaRecorderRef.current = recorder;
       recorder.start();
       setIsRecording(true);
+      setRecordingElapsedSec(0);
+      recordingTimerRef.current = window.setInterval(() => {
+        setRecordingElapsedSec(Math.floor((Date.now() - recordingStartedAtRef.current) / 1000));
+      }, 500);
     } catch {
       toast.error('Microphone permission is required for voice messages.');
     }
+  };
+
+  const stopAndAttachRecording = () => {
+    if (!isRecording || !mediaRecorderRef.current) return;
+    discardRecordingRef.current = false;
+    mediaRecorderRef.current.stop();
   };
 
   // On-demand 76-language translation
@@ -430,8 +775,9 @@ export default function TeamChatPage() {
     const el = document.getElementById(`chat-msg-${messageId}`);
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      setHighlightedMsgId(messageId);
-      window.setTimeout(() => setHighlightedMsgId(null), 2000);
+      triggerMessageHighlight(messageId);
+    } else {
+      toast.info('Original message is older — load older messages to view it.');
     }
   };
 
@@ -440,10 +786,16 @@ export default function TeamChatPage() {
   const canSend =
     !sendMutation.isPending &&
     !isUploading &&
-    (composerText.trim().length > 0 || pendingAttachments.length > 0 || Boolean(pendingQuoteShare));
+    !isRecording &&
+    (editingMsg
+      ? composerText.trim().length > 0 && composerText.trim() !== editingMsg.body.trim()
+      : composerText.trim().length > 0 || pendingAttachments.length > 0 || Boolean(pendingQuoteShare));
 
   return (
-    <div className="flex h-[calc(100dvh-6.25rem)] md:h-[calc(100dvh-6.75rem)] w-full max-w-7xl mx-auto overflow-hidden rounded-2xl border border-border bg-card shadow-xs">
+    <div
+      style={mobileViewportHeight ? { height: `${mobileViewportHeight}px` } : undefined}
+      className="flex h-[calc(100dvh-6.25rem)] md:h-[calc(100dvh-6.75rem)] w-full max-w-7xl mx-auto overflow-hidden rounded-2xl border border-border bg-card shadow-xs"
+    >
       {/* Left Sidebar: DM & Group Conversations */}
       {showRoomList && (
         <aside className="flex w-full md:w-80 lg:w-84 shrink-0 flex-col border-r border-border bg-card">
@@ -460,6 +812,7 @@ export default function TeamChatPage() {
                 size="icon-sm"
                 variant="outline"
                 title="New Direct Message"
+                aria-label="New direct message"
                 onClick={() => setNewDmOpen(true)}
                 className="h-8 w-8"
               >
@@ -469,6 +822,7 @@ export default function TeamChatPage() {
                 size="icon-sm"
                 variant="outline"
                 title="Create Group Chat"
+                aria-label="Create group chat"
                 onClick={() => setNewGroupOpen(true)}
                 className="h-8 w-8"
               >
@@ -485,6 +839,7 @@ export default function TeamChatPage() {
                 value={roomFilter}
                 onChange={(e) => setRoomFilter(e.target.value)}
                 placeholder="Search chats..."
+                aria-label="Search conversations"
                 className="w-full h-8 rounded-xl border border-border bg-background pl-8 pr-3 text-xs outline-none focus:ring-2 focus:ring-ring"
               />
             </div>
@@ -495,6 +850,13 @@ export default function TeamChatPage() {
               <div className="flex items-center justify-center py-12 text-xs text-muted-foreground">
                 <Loader2 className="h-4 w-4 animate-spin mr-2" />
                 Loading conversations...
+              </div>
+            ) : roomsQuery.isError ? (
+              <div className="py-12 px-4 text-center space-y-2.5">
+                <p className="text-xs text-destructive">Could not load conversations.</p>
+                <Button size="sm" variant="outline" onClick={() => void roomsQuery.refetch()}>
+                  <RefreshCw className="h-3.5 w-3.5 mr-1.5" /> Retry
+                </Button>
               </div>
             ) : filteredRooms.length === 0 ? (
               <div className="py-12 px-4 text-center space-y-2">
@@ -564,7 +926,46 @@ export default function TeamChatPage() {
 
       {/* Right Pane: Active Conversation */}
       {showChatPane && (
-        <section className="flex flex-1 flex-col min-w-0 bg-background/40">
+        <section
+          className="relative flex flex-1 flex-col min-w-0 bg-background/40"
+          onDragEnter={(e) => {
+            if (!activeRoomId || editingMsg) return;
+            if (!e.dataTransfer.types.includes('Files')) return;
+            e.preventDefault();
+            dragDepthRef.current += 1;
+            setIsDraggingFile(true);
+          }}
+          onDragOver={(e) => {
+            if (!activeRoomId || editingMsg) return;
+            if (!e.dataTransfer.types.includes('Files')) return;
+            e.preventDefault();
+          }}
+          onDragLeave={(e) => {
+            if (!activeRoomId) return;
+            e.preventDefault();
+            dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+            if (dragDepthRef.current === 0) setIsDraggingFile(false);
+          }}
+          onDrop={(e) => {
+            if (!activeRoomId || editingMsg) return;
+            e.preventDefault();
+            dragDepthRef.current = 0;
+            setIsDraggingFile(false);
+            if (e.dataTransfer.files?.length) {
+              void handleFilesSelected(e.dataTransfer.files);
+            }
+          }}
+        >
+          {isDraggingFile && (
+            <div className="pointer-events-none absolute inset-3 z-40 flex flex-col items-center justify-center rounded-2xl border-2 border-dashed border-primary bg-background/90 backdrop-blur-xs text-primary">
+              <Upload className="h-8 w-8 mb-2" />
+              <span className="text-sm font-bold">Drop files to attach</span>
+              <span className="text-xs text-muted-foreground mt-0.5">
+                Images, PDFs, CSV/Office docs (≤10 MB), or audio (≤5 MB)
+              </span>
+            </div>
+          )}
+
           {!activeRoomId || !activeRoomSummary ? (
             <div className="flex flex-1 flex-col items-center justify-center p-6 text-center text-muted-foreground">
               <MessageSquare className="h-10 w-10 opacity-30 mb-3" />
@@ -583,6 +984,7 @@ export default function TeamChatPage() {
                     <Button
                       size="icon-sm"
                       variant="ghost"
+                      aria-label="Back to conversations"
                       onClick={() => navigate('/chat')}
                       className="h-8 w-8 shrink-0"
                     >
@@ -607,6 +1009,7 @@ export default function TeamChatPage() {
                     size="sm"
                     variant="outline"
                     onClick={() => setSharedMediaOpen(true)}
+                    aria-label="View shared media, files, quotes, and links"
                     className="h-8 px-2.5 text-xs rounded-full"
                     title="Shared media, files, quotes & links"
                   >
@@ -616,6 +1019,8 @@ export default function TeamChatPage() {
                   <Button
                     size="icon-sm"
                     variant={inChatSearchOpen ? 'secondary' : 'outline'}
+                    aria-label="Search in conversation"
+                    aria-pressed={inChatSearchOpen}
                     onClick={() => {
                       setInChatSearchOpen((prev) => !prev);
                       if (inChatSearchOpen) setInChatSearch('');
@@ -628,6 +1033,8 @@ export default function TeamChatPage() {
                   <Button
                     size="icon-sm"
                     variant="outline"
+                    aria-label={activeRoomSummary.isMuted ? 'Unmute conversation' : 'Mute conversation'}
+                    aria-pressed={activeRoomSummary.isMuted}
                     onClick={() => muteMutation.mutate(!activeRoomSummary.isMuted)}
                     title={activeRoomSummary.isMuted ? 'Unmute conversation' : 'Mute conversation'}
                     className="h-8 w-8 rounded-full"
@@ -642,6 +1049,7 @@ export default function TeamChatPage() {
                     <Button
                       size="icon-sm"
                       variant="outline"
+                      aria-label="Group details and members"
                       onClick={() => setGroupInfoOpen(true)}
                       title="Group details & members"
                       className="h-8 w-8 rounded-full"
@@ -661,12 +1069,14 @@ export default function TeamChatPage() {
                     value={inChatSearch}
                     onChange={(e) => setInChatSearch(e.target.value)}
                     placeholder="Search messages or transcripts in this chat..."
+                    aria-label="Search messages in conversation"
                     className="flex-1 bg-transparent text-xs text-foreground outline-none"
                     autoFocus
                   />
                   {inChatSearch && (
                     <button
                       type="button"
+                      aria-label="Clear search"
                       onClick={() => setInChatSearch('')}
                       className="text-muted-foreground hover:text-foreground cursor-pointer"
                     >
@@ -677,70 +1087,133 @@ export default function TeamChatPage() {
               )}
 
               {/* Messages Feed */}
-              <div className="flex-1 overflow-y-auto px-3 sm:px-5 py-4 space-y-3.5">
-                {messagesQuery.isLoading ? (
-                  <div className="flex items-center justify-center py-12 text-xs text-muted-foreground">
-                    <Loader2 className="h-4 w-4 animate-spin mr-2" />
-                    Loading messages...
-                  </div>
-                ) : messages.length === 0 ? (
-                  <div className="py-12 text-center text-xs text-muted-foreground">
-                    {inChatSearch.trim()
-                      ? 'No messages match your search.'
-                      : 'No messages yet. Say hello or share a quote below.'}
-                  </div>
-                ) : (
-                  messages.map((msg) => {
-                    const isMine = Boolean(msg.senderId && msg.senderId === user?.id);
-                    return (
-                      <ChatMessageItemBubble
-                        key={msg.id}
-                        message={msg}
-                        isMine={isMine}
-                        canDelete={isMine || canDeleteAny}
-                        highlighted={highlightedMsgId === msg.id}
-                        preferredLangCode={preferredLangCode}
-                        translation={translations[msg.id]}
-                        onReply={(m) => {
-                          setEditingMsg(null);
-                          setReplyTo(m);
-                        }}
-                        onEdit={(m) => {
-                          setReplyTo(null);
-                          setEditingMsg(m);
-                          setComposerText(m.body);
-                        }}
-                        onDelete={(m) => deleteMutation.mutate(m.id)}
-                        onTranslateQuick={(m, lang) => void handleTranslate(m, lang)}
-                        onOpenTranslatePicker={(m) => {
-                          setLangSearch('');
-                          setTranslateTargetMsg(m);
-                        }}
-                        onJumpToMessage={jumpToMessage}
-                        onPreviewAttachments={(items, idx) =>
-                          setPreviewState({ open: true, items, index: idx })
-                        }
-                      />
-                    );
-                  })
+              <div className="relative flex-1 min-h-0 flex flex-col">
+                <div
+                  ref={messagesContainerRef}
+                  onScroll={handleFeedScroll}
+                  className="flex-1 overflow-y-auto px-3 sm:px-5 py-4 space-y-3.5"
+                >
+                  {canLoadOlder && (
+                    <div className="flex justify-center pb-1">
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        disabled={isLoadingOlder}
+                        onClick={() => void handleLoadOlderMessages()}
+                        className="rounded-full text-xs"
+                      >
+                        {isLoadingOlder ? (
+                          <Loader2 className="h-3 w-3 animate-spin mr-1.5" />
+                        ) : null}
+                        Load older messages
+                      </Button>
+                    </div>
+                  )}
+
+                  {messagesQuery.isLoading ? (
+                    <div className="flex items-center justify-center py-12 text-xs text-muted-foreground">
+                      <Loader2 className="h-4 w-4 animate-spin mr-2" />
+                      Loading messages...
+                    </div>
+                  ) : messagesQuery.isError ? (
+                    <div className="py-12 text-center space-y-2.5">
+                      <p className="text-xs text-destructive">Failed to load messages.</p>
+                      <Button size="sm" variant="outline" onClick={() => void messagesQuery.refetch()}>
+                        <RefreshCw className="h-3.5 w-3.5 mr-1.5" /> Retry
+                      </Button>
+                    </div>
+                  ) : messages.length === 0 ? (
+                    <div className="py-12 text-center text-xs text-muted-foreground">
+                      {activeSearchTerm
+                        ? 'No messages match your search.'
+                        : 'No messages yet. Say hello or share a quote below.'}
+                    </div>
+                  ) : (
+                    messages.map((msg) => {
+                      const isMine = Boolean(msg.senderId && msg.senderId === user?.id);
+                      return (
+                        <ChatMessageItemBubble
+                          key={msg.id}
+                          message={msg}
+                          isMine={isMine}
+                          canDelete={isMine || canDeleteAny}
+                          highlighted={highlightedMsgId === msg.id}
+                          preferredLangCode={preferredLangCode}
+                          translation={translations[msg.id]}
+                          onReply={(m) => {
+                            setEditingMsg(null);
+                            setReplyTo(m);
+                            textareaRef.current?.focus();
+                          }}
+                          onEdit={(m) => {
+                            setReplyTo(null);
+                            setEditingMsg(m);
+                            setComposerText(m.body);
+                            window.requestAnimationFrame(() => {
+                              adjustTextareaHeight();
+                              textareaRef.current?.focus();
+                            });
+                          }}
+                          onDelete={(m) => setDeleteConfirmMsg(m)}
+                          onTranslateQuick={(m, lang) => void handleTranslate(m, lang)}
+                          onOpenTranslatePicker={(m) => {
+                            setLangSearch('');
+                            setTranslateTargetMsg(m);
+                          }}
+                          onJumpToMessage={jumpToMessage}
+                          onPreviewAttachments={(items, idx) =>
+                            setPreviewState({ open: true, items, index: idx })
+                          }
+                          onManageQuoteShares={(quoteId, quoteName) =>
+                            setManageSharesTarget({ quoteId, quoteName })
+                          }
+                        />
+                      );
+                    })
+                  )}
+                  <div ref={messagesEndRef} />
+                </div>
+
+                {/* Floating Jump-to-Latest Button */}
+                {showJumpToLatest && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      isNearBottomRef.current = true;
+                      setShowJumpToLatest(false);
+                      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+                    }}
+                    className="absolute bottom-3 right-4 z-20 inline-flex items-center gap-1.5 rounded-full border border-border bg-card/95 px-3 py-1.5 text-xs font-semibold text-foreground shadow-md backdrop-blur-xs hover:bg-accent cursor-pointer"
+                  >
+                    <ArrowDown className="h-3.5 w-3.5 text-primary" />
+                    Jump to latest
+                  </button>
                 )}
-                <div ref={messagesEndRef} />
               </div>
 
               {/* Composer Area */}
               <div className="relative border-t border-border bg-card p-2.5 sm:p-3 space-y-2">
                 {/* @mention Autocomplete Popover */}
                 {mentionCandidates.length > 0 && (
-                  <div className="absolute bottom-full left-3 right-3 mb-1.5 max-w-xs rounded-xl border border-border bg-popover p-1 shadow-xl z-30">
+                  <div
+                    role="listbox"
+                    aria-label="Mention a teammate"
+                    className="absolute bottom-full left-3 right-3 mb-1.5 max-w-xs rounded-xl border border-border bg-popover p-1 shadow-xl z-50"
+                  >
                     <div className="px-2 py-1 text-[10px] font-bold uppercase tracking-wider text-muted-foreground">
                       Tag teammate
                     </div>
-                    {mentionCandidates.map((m) => (
+                    {mentionCandidates.map((m, idx) => (
                       <button
                         key={m.userId}
                         type="button"
+                        role="option"
+                        aria-selected={idx === safeMentionIdx}
                         onClick={() => insertMention(m)}
-                        className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs hover:bg-accent cursor-pointer"
+                        className={cn(
+                          'flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs cursor-pointer',
+                          idx === safeMentionIdx ? 'bg-accent text-accent-foreground' : 'hover:bg-accent/70'
+                        )}
                       >
                         <span className="font-semibold text-foreground truncate">
                           {m.fullName || m.firstName}
@@ -764,10 +1237,14 @@ export default function TeamChatPage() {
                     </div>
                     <button
                       type="button"
+                      aria-label={editingMsg ? 'Cancel editing' : 'Cancel reply'}
                       onClick={() => {
                         setReplyTo(null);
                         setEditingMsg(null);
-                        if (editingMsg) setComposerText('');
+                        if (editingMsg) {
+                          setComposerText('');
+                          if (textareaRef.current) textareaRef.current.style.height = 'auto';
+                        }
                       }}
                       className="text-muted-foreground hover:text-foreground cursor-pointer"
                     >
@@ -794,6 +1271,7 @@ export default function TeamChatPage() {
                     </div>
                     <button
                       type="button"
+                      aria-label="Remove attached quote"
                       onClick={() => setPendingQuoteShare(null)}
                       className="text-muted-foreground hover:text-foreground cursor-pointer"
                     >
@@ -816,9 +1294,39 @@ export default function TeamChatPage() {
                         onRemove={() => {
                           if (att.previewUrl) URL.revokeObjectURL(att.previewUrl);
                           setPendingAttachments((prev) => prev.filter((x) => x.id !== att.id));
+                          void deletePendingChatAttachment(att.id);
                         }}
                       />
                     ))}
+                  </div>
+                )}
+
+                {/* Inline Voice Recording Bar */}
+                {isRecording && (
+                  <div className="flex items-center justify-between gap-2 rounded-xl border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs">
+                    <div className="flex items-center gap-2 font-semibold text-destructive">
+                      <span className="h-2.5 w-2.5 rounded-full bg-destructive animate-pulse" />
+                      <span>Recording voice note · {formatDuration(recordingElapsedSec)}</span>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="ghost"
+                        onClick={stopAndDiscardRecording}
+                        className="text-muted-foreground hover:text-destructive"
+                      >
+                        <Trash2 className="h-3.5 w-3.5 mr-1" /> Cancel
+                      </Button>
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant="destructive"
+                        onClick={stopAndAttachRecording}
+                      >
+                        <Square className="h-3 w-3 mr-1" /> Stop &amp; Attach
+                      </Button>
+                    </div>
                   </div>
                 )}
 
@@ -836,9 +1344,10 @@ export default function TeamChatPage() {
                     type="button"
                     size="icon-sm"
                     variant="ghost"
-                    disabled={isUploading || Boolean(editingMsg)}
+                    disabled={isUploading || isRecording || Boolean(editingMsg)}
                     onClick={() => fileInputRef.current?.click()}
                     title="Attach image, PDF, CSV, Office doc, or audio"
+                    aria-label="Attach file"
                     className="h-8 w-8 rounded-xl shrink-0"
                   >
                     {isUploading ? (
@@ -851,9 +1360,10 @@ export default function TeamChatPage() {
                     type="button"
                     size="icon-sm"
                     variant="ghost"
-                    disabled={Boolean(editingMsg)}
+                    disabled={isRecording || Boolean(editingMsg)}
                     onClick={() => setShareQuoteOpen(true)}
                     title="Share quote card or PDF copy"
+                    aria-label="Share quote"
                     className="h-8 w-8 rounded-xl shrink-0"
                   >
                     <Share2 className="h-4 w-4" />
@@ -863,25 +1373,72 @@ export default function TeamChatPage() {
                     size="icon-sm"
                     variant={isRecording ? 'destructive' : 'ghost'}
                     disabled={isUploading || Boolean(editingMsg)}
-                    onClick={() => void toggleVoiceRecording()}
-                    title={isRecording ? 'Stop recording' : 'Record voice note'}
+                    onClick={() => (isRecording ? stopAndAttachRecording() : void startVoiceRecording())}
+                    title={isRecording ? 'Stop and attach voice note' : 'Record voice note'}
+                    aria-label={isRecording ? 'Stop recording voice note' : 'Record voice note'}
+                    aria-pressed={isRecording}
                     className="h-8 w-8 rounded-xl shrink-0"
                   >
                     {isRecording ? <Square className="h-3.5 w-3.5" /> : <Mic className="h-4 w-4" />}
                   </Button>
 
                   <textarea
+                    ref={textareaRef}
                     rows={1}
                     value={composerText}
-                    onChange={(e) => setComposerText(e.target.value)}
+                    onChange={(e) => {
+                      setComposerText(e.target.value);
+                      setMentionActiveIdx(0);
+                      adjustTextareaHeight();
+                    }}
+                    onPaste={(e) => {
+                      if (editingMsg || isRecording) return;
+                      const files = Array.from(e.clipboardData.files || []).filter((f) =>
+                        f.type.startsWith('image/')
+                      );
+                      if (files.length > 0) {
+                        e.preventDefault();
+                        void handleFilesSelected(files);
+                      }
+                    }}
                     onKeyDown={(e) => {
-                      if (e.key === 'Enter' && !e.shiftKey) {
+                      if (mentionCandidates.length > 0) {
+                        if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          setMentionActiveIdx((prev) => (prev + 1) % mentionCandidates.length);
+                          return;
+                        }
+                        if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          setMentionActiveIdx(
+                            (prev) => (prev - 1 + mentionCandidates.length) % mentionCandidates.length
+                          );
+                          return;
+                        }
+                        if (e.key === 'Enter' || e.key === 'Tab') {
+                          e.preventDefault();
+                          const picked = mentionCandidates[safeMentionIdx];
+                          if (picked) insertMention(picked);
+                          return;
+                        }
+                        if (e.key === 'Escape') {
+                          e.preventDefault();
+                          setComposerText((prev) => prev.replace(/(^|\s)@[A-Za-z0-9._-]*$/, '$1'));
+                          return;
+                        }
+                      }
+
+                      if (e.key === 'Enter' && !e.shiftKey && !isMobile) {
                         e.preventDefault();
                         if (canSend) sendMutation.mutate();
                       }
                     }}
-                    placeholder="Write a message... Type @ to mention a teammate"
-                    className="flex-1 resize-none bg-transparent py-1.5 px-1 text-sm text-foreground placeholder:text-muted-foreground outline-none max-h-32"
+                    placeholder={
+                      editingMsg
+                        ? 'Edit your message...'
+                        : 'Write a message... Type @ to mention a teammate'
+                    }
+                    className="flex-1 resize-none bg-transparent py-1.5 px-1 text-sm text-foreground placeholder:text-muted-foreground outline-none max-h-32 overflow-y-auto"
                   />
 
                   <Button
@@ -890,7 +1447,7 @@ export default function TeamChatPage() {
                     disabled={!canSend}
                     onClick={() => sendMutation.mutate()}
                     className="h-8 w-8 rounded-xl shrink-0"
-                    aria-label="Send message"
+                    aria-label={editingMsg ? 'Save edited message' : 'Send message'}
                   >
                     {sendMutation.isPending ? (
                       <Loader2 className="h-4 w-4 animate-spin" />
@@ -910,6 +1467,7 @@ export default function TeamChatPage() {
         open={newDmOpen}
         onOpenChange={setNewDmOpen}
         directory={directory}
+        isLoadingDirectory={directoryQuery.isLoading}
         currentUserId={user?.id || ''}
         onRoomReady={(rid) => navigate(`/chat/${rid}`)}
       />
@@ -917,6 +1475,7 @@ export default function TeamChatPage() {
         open={newGroupOpen}
         onOpenChange={setNewGroupOpen}
         directory={directory}
+        isLoadingDirectory={directoryQuery.isLoading}
         currentUserId={user?.id || ''}
         onRoomReady={(rid) => navigate(`/chat/${rid}`)}
       />
@@ -947,6 +1506,45 @@ export default function TeamChatPage() {
           />
         </>
       )}
+
+      <ManageQuoteSharesDialog
+        open={Boolean(manageSharesTarget)}
+        onOpenChange={(open) => {
+          if (!open) setManageSharesTarget(null);
+        }}
+        quoteId={manageSharesTarget?.quoteId ?? null}
+        quoteName={manageSharesTarget?.quoteName}
+      />
+
+      {/* Delete Message Confirmation Dialog */}
+      <AlertDialog
+        open={Boolean(deleteConfirmMsg)}
+        onOpenChange={(open) => {
+          if (!open) setDeleteConfirmMsg(null);
+        }}
+      >
+        <AlertDialogContent className="bg-card border-border text-foreground">
+          <AlertDialogHeader>
+            <AlertDialogTitle>Delete message?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This message will be replaced with a deleted placeholder for everyone in the conversation.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={deleteMutation.isPending}
+              onClick={(e) => {
+                e.preventDefault();
+                if (deleteConfirmMsg) deleteMutation.mutate(deleteConfirmMsg.id);
+              }}
+              className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+            >
+              {deleteMutation.isPending ? 'Deleting...' : 'Delete'}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* Top-Level Searchable 76-Language Translation Dialog */}
       <Dialog

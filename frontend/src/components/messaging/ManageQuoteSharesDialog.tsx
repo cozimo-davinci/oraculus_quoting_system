@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Loader2, RefreshCw, ShieldAlert, Trash2, Users, User } from 'lucide-react';
+import { Loader2, Lock, RefreshCw, ShieldAlert, Trash2, Users, User } from 'lucide-react';
 import { toast } from 'sonner';
 import API from '@/services/api';
 import {
@@ -19,6 +19,9 @@ interface QuoteShareRecord {
   granteeLabel: string;
   roomId: string | null;
   grantedByName: string;
+  grantedByRole?: 'user' | 'admin' | 'sysadmin' | null;
+  canRevoke?: boolean;
+  revokeBlockedReason?: string | null;
   createdAt: string;
 }
 
@@ -125,11 +128,21 @@ export function ManageQuoteSharesDialog({
                       )}
                     </div>
                     <div className="text-xs text-muted-foreground truncate">
-                      Granted by {s.grantedByName} · {new Date(s.createdAt).toLocaleDateString()}
+                      Granted by {s.grantedByName}
+                      {s.grantedByRole === 'sysadmin' ? ' (SysAdmin)' : ''} ·{' '}
+                      {new Date(s.createdAt).toLocaleDateString()}
                     </div>
                   </div>
                 </div>
-                {confirmRevokeId === s.id ? (
+                {s.canRevoke === false ? (
+                  <span
+                    title={s.revokeBlockedReason || 'You cannot revoke this share'}
+                    className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-border bg-muted/60 px-2 py-1 text-[11px] font-medium text-muted-foreground"
+                  >
+                    <Lock className="h-3 w-3" />
+                    {s.grantedByRole === 'sysadmin' ? 'SysAdmin only' : 'Protected'}
+                  </span>
+                ) : confirmRevokeId === s.id ? (
                   <div className="flex items-center gap-1 shrink-0">
                     <Button
                       size="xs"

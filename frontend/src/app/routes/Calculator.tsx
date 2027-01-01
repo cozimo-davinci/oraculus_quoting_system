@@ -294,11 +294,17 @@ export default function Calculator() {
             (presence.isLockedByOtherHuman || presence.isLockedByOtherTab || presence.isLockedByAi));
     isEditLockedRef.current = isEditLocked;
     const effectiveCanEdit = ownershipLoaded && ownership.canEdit && !isEditLocked;
+    const ownershipRef = useRef(ownership);
+    ownershipRef.current = ownership;
 
     useEffect(() => {
         const onRevoked = (ev: Event) => {
             const detail = (ev as CustomEvent<{ quoteId?: string }>).detail;
             if (detail?.quoteId && detail.quoteId === loadedQuoteId) {
+                // Only evict viewers whose access came from a revocable chat read-share (never wipe an editor's session)
+                if (ownershipRef.current.accessMode && ownershipRef.current.accessMode !== 'chat_readonly') {
+                    return;
+                }
                 clearDraftBuffer(user?.id, loadedQuoteId);
                 useQuoteStore.getState().discardUnsavedChanges();
                 toast.error('Your read-only access to this quote was revoked.');
@@ -915,7 +921,9 @@ export default function Calculator() {
                         <strong>Read-only view</strong>
                         {ownership.accessMode === 'chat_readonly'
                             ? ` — Shared with you${ownership.sharedByName ? ` by ${ownership.sharedByName}` : ''} via Team Chat. Editing, duplicating, and Dalibor are disabled.`
-                            : ' — You have view-only access to this quote.'}
+                            : ownership.accessMode === 'series_readonly'
+                              ? ' — Your account does not have edit permission for one or more product series in this quote.'
+                              : ' — You have view-only access to this quote.'}
                     </span>
                     <div className="flex items-center gap-2">
                         <Button

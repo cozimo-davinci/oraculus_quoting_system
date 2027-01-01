@@ -17,6 +17,7 @@ import {
   hasRoleAtLeast,
   normalizeAllowedSeries,
   normalizeUserRole,
+  type ActiveDoorSeries,
   type ChatAttachmentDTO,
   type ChatDirectoryUser,
   type ChatQuoteCardDTO,
@@ -43,6 +44,11 @@ import {
   translateMessageText,
 } from '../services/messaging/translationService';
 import { fetchLinkPreviewMetadata } from '../services/messaging/linkPreviewService';
+import {
+  canEditQuoteWithSeries,
+  filterUsersLosingQuoteAccess,
+  hasNativeQuoteAccess,
+} from '../services/messaging/quoteSharePolicy';
 import { QuoteService } from '../services/quoteService';
 import { getActiveCatalog } from '../services/vaultService';
 import { renderQuotePdfBytes } from '../services/pdfService';
@@ -166,9 +172,12 @@ async function evictMemberFromRoomShares(env: Env, roomId: string, userId: strin
     new Set(((activeShares || []) as Array<{ quote_id: string }>).map((s) => s.quote_id))
   );
   await Promise.all(
-    quoteIds.map((quoteId) =>
-      pushRealtimeEvent(env, { userIds: [userId] }, { type: 'quote_access_revoked', quoteId, roomId })
-    )
+    quoteIds.map(async (quoteId) => {
+      const evicted = await filterUsersLosingQuoteAccess(env, quoteId, [userId]);
+      if (evicted.length > 0) {
+        await pushRealtimeEvent(env, { userIds: evicted }, { type: 'quote_access_revoked', quoteId, roomId });
+      }
+    })
   );
 }
 
@@ -223,7 +232,7 @@ function extractMessageQuoteRefs(
  */
 async function hydrateQuoteCardsForViewer(
   env: Env,
-  actor: { userId: string; role: UserRole },
+  actor: { userId: string; role: UserRole; allowedSeries: ActiveDoorSeries[] },
   refs: Array<{ quoteId: string; shareId: string | null }>
 ): Promise<Map<string, ChatQuoteCardDTO>> {
   const result = new Map<string, ChatQuoteCardDTO>();
@@ -333,9 +342,9 @@ async function hydrateQuoteCardsForViewer(
 
     const createdBy = String(q.created_by || q.user_id || '');
     const assignedTo = String(q.assigned_to || q.user_id || '');
-    const canEdit = isAdmin || createdBy === actor.userId || assignedTo === actor.userId;
+    const hasNative = isAdmin || createdBy === actor.userId || assignedTo === actor.userId;
     const activeShare = activeShareByQuote.get(ref.quoteId);
-    const canView = canEdit || participantQuoteIds.has(ref.quoteId) || Boolean(activeShare);
+    const canView = hasNative || participantQuoteIds.has(ref.quoteId) || Boolean(activeShare);
 
     if (!canView) {
       result.set(key, {
@@ -366,6 +375,7 @@ async function hydrateQuoteCardsForViewer(
       Array.isArray(q.series_list) && q.series_list.length > 0
         ? (q.series_list as string[])
         : extractQuoteSeriesList(syntheticRow);
+    const canEdit = canEditQuoteWithSeries(actor, { createdBy, assignedTo }, seriesList);
 
     result.set(key, {
       quoteId: ref.quoteId,
@@ -374,7 +384,7 @@ async function hydrateQuoteCardsForViewer(
       revoked: false,
       canEdit,
       grantedByName:
-        typeof activeShare?.granted_by_name_snapshot === 'string'
+        !hasNative && typeof activeShare?.granted_by_name_snapshot === 'string'
           ? activeShare.granted_by_name_snapshot
           : null,
       quoteName: typeof q.quote_name === 'string' ? q.quote_name : 'Untitled Quote',
@@ -1720,33 +1730,45 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
               if (access.room.type === 'dm') {
                 const recipientId = targetUserIds[0];
                 if (recipientId) {
-                  const { data: createdShare, error: shareErr } = await adminDb
-                    .from('quote_read_shares')
-                    .insert({
-                      quote_id: qs.quoteId,
-                      scope_type: 'user',
-                      grantee_user_id: recipientId,
-                      room_id: roomId,
-                      granted_by: actor.userId,
-                      granted_by_name_snapshot: actorFirst,
-                    })
-                    .select('id')
-                    .maybeSingle();
+                  // Skip creating a redundant ghost read-share when the DM recipient already has native quote access
+                  const dir = await getDir();
+                  const recipientInfo = dir.get(recipientId);
+                  const recipientHasNative = recipientInfo
+                    ? hasNativeQuoteAccess(
+                        { id: recipientId, role: recipientInfo.role },
+                        { createdBy: hydrated.quote.createdBy, assignedTo: hydrated.quote.assignedTo }
+                      )
+                    : false;
 
-                  if (shareErr?.code === '23505') {
-                    const { data: existingShare } = await adminDb
+                  if (!recipientHasNative) {
+                    const { data: createdShare, error: shareErr } = await adminDb
                       .from('quote_read_shares')
+                      .insert({
+                        quote_id: qs.quoteId,
+                        scope_type: 'user',
+                        grantee_user_id: recipientId,
+                        room_id: roomId,
+                        granted_by: actor.userId,
+                        granted_by_name_snapshot: actorFirst,
+                      })
                       .select('id')
-                      .eq('quote_id', qs.quoteId)
-                      .eq('scope_type', 'user')
-                      .eq('grantee_user_id', recipientId)
-                      .is('revoked_at', null)
                       .maybeSingle();
-                    thisShareId = existingShare?.id ? String(existingShare.id) : null;
-                  } else if (shareErr) {
-                    throw shareErr;
-                  } else if (createdShare?.id) {
-                    thisShareId = String(createdShare.id);
+
+                    if (shareErr?.code === '23505') {
+                      const { data: existingShare } = await adminDb
+                        .from('quote_read_shares')
+                        .select('id')
+                        .eq('quote_id', qs.quoteId)
+                        .eq('scope_type', 'user')
+                        .eq('grantee_user_id', recipientId)
+                        .is('revoked_at', null)
+                        .maybeSingle();
+                      thisShareId = existingShare?.id ? String(existingShare.id) : null;
+                    } else if (shareErr) {
+                      throw shareErr;
+                    } else if (createdShare?.id) {
+                      thisShareId = String(createdShare.id);
+                    }
                   }
                 }
               } else {
@@ -1779,14 +1801,16 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
                 }
               }
 
-              logJson('info', {
-                requestId: c.get('requestId'),
-                event: 'quote_read_share_granted',
-                quoteId: qs.quoteId,
-                shareId: thisShareId,
-                roomId,
-                actorUserId: actor.userId,
-              });
+              if (thisShareId) {
+                logJson('info', {
+                  requestId: c.get('requestId'),
+                  event: 'quote_read_share_granted',
+                  quoteId: qs.quoteId,
+                  shareId: thisShareId,
+                  roomId,
+                  actorUserId: actor.userId,
+                });
+              }
             }
 
             liveQuoteEntries.push({
@@ -1902,16 +1926,16 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
           countsTowardBadge: true,
         };
       }
-      if (grantedLiveEntries.length > 0) {
-        const primary = grantedLiveEntries[0];
+      if (liveQuoteEntries.length > 0) {
+        const primary = liveQuoteEntries[0];
         return {
           recipientUserId: uid,
           actorUserId: actor.userId,
           actorName: senderFirstName,
           category: 'quote_shared',
           title:
-            grantedLiveEntries.length > 1
-              ? `${senderFirstName} shared ${grantedLiveEntries.length} quotes with you`
+            liveQuoteEntries.length > 1
+              ? `${senderFirstName} shared ${liveQuoteEntries.length} quotes with you`
               : `${senderFirstName} shared a quote with you`,
           body: sharedQuoteSummary || snippet,
           deepLink: `/chat/${roomId}?msg=${insertedMsg.id}`,

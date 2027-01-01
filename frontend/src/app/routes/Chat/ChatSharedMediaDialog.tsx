@@ -156,8 +156,8 @@ export function ChatSharedMediaDialog({
               <div className="py-12 text-center text-xs text-muted-foreground">No quotes shared in this chat yet.</div>
             ) : (
               <div className="space-y-2.5">
-                {quotes.map((q) => (
-                  <div key={q.messageId}>
+                {quotes.map((q, idx) => (
+                  <div key={`${q.messageId}-${q.card.quoteId}-${q.card.shareId || idx}`}>
                     <div className="text-[11px] text-muted-foreground mb-1">
                       Shared by {q.senderFirstName} · {new Date(q.createdAt).toLocaleDateString()}
                     </div>

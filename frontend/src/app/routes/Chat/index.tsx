@@ -1598,6 +1598,15 @@ export default function TeamChatPage() {
             open={shareQuoteOpen}
             onOpenChange={setShareQuoteOpen}
             roomType={activeRoomSummary.type}
+            dmPeer={
+              activeRoomSummary.type === 'dm' && activeRoomSummary.peer
+                ? {
+                    id: activeRoomSummary.peer.id,
+                    firstName: activeRoomSummary.peer.firstName,
+                    role: activeRoomSummary.peer.role,
+                  }
+                : null
+            }
             onSelectQuote={(payload) => {
               setPendingQuoteShares((prev) => {
                 const exists = prev.some(

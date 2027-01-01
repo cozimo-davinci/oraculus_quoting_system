@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { FileText, Layers, Loader2, RefreshCw, Search, Share2 } from 'lucide-react';
+import { FileText, Layers, Loader2, RefreshCw, Search, Share2, ShieldCheck } from 'lucide-react';
+import { hasRoleAtLeast, type UserRole } from '@sliding-doors/shared';
 import API from '@/services/api';
 import {
   Dialog,
@@ -17,6 +18,9 @@ interface ShareableQuoteItem {
   short_id?: string | null;
   quote_name?: string | null;
   customer_name?: string | null;
+  created_by?: string | null;
+  assigned_to?: string | null;
+  user_id?: string | null;
   total?: number | null;
   can_edit?: boolean;
   series_list?: string[];
@@ -35,6 +39,11 @@ interface ShareQuoteDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   roomType: 'dm' | 'group';
+  dmPeer?: {
+    id: string;
+    firstName: string;
+    role: UserRole;
+  } | null;
   onSelectQuote: (payload: SelectedQuoteSharePayload) => void;
 }
 
@@ -42,6 +51,7 @@ export function ShareQuoteDialog({
   open,
   onOpenChange,
   roomType,
+  dmPeer,
   onSelectQuote,
 }: ShareQuoteDialogProps) {
   const [search, setSearch] = useState('');
@@ -77,13 +87,26 @@ export function ShareQuoteDialog({
 
   const quotes = data?.quotes ?? [];
 
+  const dmPeerNativeReason: string | null = (() => {
+    if (roomType !== 'dm' || !dmPeer || !selected) return null;
+    if (hasRoleAtLeast(dmPeer.role, 'admin')) {
+      return dmPeer.role === 'sysadmin' ? 'a SysAdmin' : 'an Admin';
+    }
+    const createdBy = selected.created_by || selected.user_id || null;
+    const assignedTo = selected.assigned_to || selected.user_id || null;
+    if (dmPeer.id === createdBy) return 'the quote creator';
+    if (dmPeer.id === assignedTo) return 'the quote assignee';
+    return null;
+  })();
+
   const handleConfirm = () => {
     if (!selected) return;
     onSelectQuote({
       quoteId: selected.id,
       quoteName: selected.quote_name || selected.customer_name || `#${selected.id.slice(0, 8)}`,
       mode,
-      grantReadAccess: mode === 'live_card' && Boolean(selected.can_edit) && grantReadAccess,
+      grantReadAccess:
+        mode === 'live_card' && Boolean(selected.can_edit) && !dmPeerNativeReason && grantReadAccess,
       includePricing,
     });
     handleOpenChange(false);
@@ -206,27 +229,43 @@ export function ShareQuoteDialog({
           </div>
 
           {mode === 'live_card' && selected && (
-            <label className="flex items-start gap-2.5 rounded-xl border border-border bg-muted/40 p-3 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={Boolean(selected.can_edit) && grantReadAccess}
-                disabled={!selected.can_edit}
-                onChange={(e) => setGrantReadAccess(e.target.checked)}
-                className="mt-0.5 h-4 w-4 rounded border-border accent-primary"
-              />
-              <div className="text-xs">
-                <div className="font-semibold text-foreground">
-                  Grant revocable read-only access
-                </div>
-                <div className="text-muted-foreground mt-0.5">
-                  {!selected.can_edit
-                    ? 'Only the quote owner, assignee, or an Admin can grant access.'
-                    : roomType === 'group'
-                      ? 'Applies to active group members (auto-revoked if removed from the group). Cross-series grants require Admin/SysAdmin.'
-                      : 'Applies to this teammate and can be revoked anytime from Manage Shared Access. Cross-series grants require Admin/SysAdmin.'}
+            dmPeerNativeReason ? (
+              <div className="flex items-start gap-2.5 rounded-xl border border-primary/25 bg-primary/5 p-3 text-xs">
+                <ShieldCheck className="h-4 w-4 text-primary shrink-0 mt-0.5" />
+                <div>
+                  <div className="font-semibold text-foreground">
+                    Native access already applies
+                  </div>
+                  <div className="text-muted-foreground mt-0.5">
+                    {dmPeer?.firstName || 'This teammate'} already has access to this quote as{' '}
+                    {dmPeerNativeReason}. Sending this Live Quote Card will not create a separate
+                    read-only share.
+                  </div>
                 </div>
               </div>
-            </label>
+            ) : (
+              <label className="flex items-start gap-2.5 rounded-xl border border-border bg-muted/40 p-3 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(selected.can_edit) && grantReadAccess}
+                  disabled={!selected.can_edit}
+                  onChange={(e) => setGrantReadAccess(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 rounded border-border accent-primary"
+                />
+                <div className="text-xs">
+                  <div className="font-semibold text-foreground">
+                    Grant revocable read-only access
+                  </div>
+                  <div className="text-muted-foreground mt-0.5">
+                    {!selected.can_edit
+                      ? 'Only the quote owner, assignee, or an Admin can grant access.'
+                      : roomType === 'group'
+                        ? 'Applies to active group members without native access (auto-revoked if removed from the group). Cross-series grants require Admin/SysAdmin.'
+                        : 'Applies to this teammate and can be revoked anytime from Manage Shared Access. Cross-series grants require Admin/SysAdmin.'}
+                  </div>
+                </div>
+              </label>
+            )
           )}
 
           {mode === 'pdf_snapshot' && (

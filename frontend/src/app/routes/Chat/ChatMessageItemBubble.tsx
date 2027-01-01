@@ -262,7 +262,7 @@ export function ChatMessageItemBubble({
                       <QuoteShareCard
                         key={`${card.quoteId}-${card.shareId || idx}`}
                         card={card}
-                        onManageAccess={onManageQuoteShares}
+                        onManageAccess={isMine ? onManageQuoteShares : undefined}
                       />
                     ))}
                   </div>

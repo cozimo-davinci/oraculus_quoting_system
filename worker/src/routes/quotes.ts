@@ -23,7 +23,11 @@ import { getActiveCatalog, VaultUnavailableError } from '../services/vaultServic
 import { emitGlobalActivity, emitPersonalNotification } from '../services/notificationService';
 import { pushRealtimeEvent } from '../realtime/client';
 import { extractFirstName } from '../services/messaging/textUtils';
-import { hasRoleAtLeast } from '@sliding-doors/shared';
+import {
+  canRevokeQuoteShare,
+  filterUsersLosingQuoteAccess,
+} from '../services/messaging/quoteSharePolicy';
+import { hasRoleAtLeast, normalizeUserRole, type UserRole } from '@sliding-doors/shared';
 
 export const quoteRoutes = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
@@ -1288,10 +1292,13 @@ quoteRoutes.get('/:id/shares', async (c) => {
     if (error) throw error;
 
     const shareList = (rows || []) as Array<Record<string, unknown>>;
-    const userIds = Array.from(
+    const profileIds = Array.from(
       new Set(
         shareList
-          .map((r) => (typeof r.grantee_user_id === 'string' ? r.grantee_user_id : null))
+          .flatMap((r) => [
+            typeof r.grantee_user_id === 'string' ? r.grantee_user_id : null,
+            typeof r.granted_by === 'string' ? r.granted_by : null,
+          ])
           .filter((x): x is string => Boolean(x))
       )
     );
@@ -1304,8 +1311,8 @@ quoteRoutes.get('/:id/shares', async (c) => {
     );
 
     const [profilesRes, roomsRes] = await Promise.all([
-      userIds.length > 0
-        ? adminDb.from('profiles').select('id, full_name').in('id', userIds)
+      profileIds.length > 0
+        ? adminDb.from('profiles').select('id, full_name, role').in('id', profileIds)
         : Promise.resolve({ data: [] as Array<Record<string, unknown>> }),
       roomIds.length > 0
         ? adminDb.from('chat_rooms').select('id, name, type').in('id', roomIds)
@@ -1313,26 +1320,44 @@ quoteRoutes.get('/:id/shares', async (c) => {
     ]);
 
     const nameMap = new Map<string, string>();
+    const roleMap = new Map<string, UserRole>();
     for (const p of (profilesRes.data || []) as Array<Record<string, unknown>>) {
-      nameMap.set(String(p.id), String(p.full_name || 'Teammate'));
+      const pid = String(p.id);
+      nameMap.set(pid, String(p.full_name || 'Teammate'));
+      roleMap.set(pid, normalizeUserRole(p.role));
     }
     const roomMap = new Map<string, string>();
     for (const r of (roomsRes.data || []) as Array<Record<string, unknown>>) {
       roomMap.set(String(r.id), r.type === 'group' ? String(r.name || 'Group Chat') : 'Direct Message');
     }
 
-    const shares = shareList.map((s) => ({
-      id: String(s.id),
-      scopeType: String(s.scope_type) as 'user' | 'room',
-      granteeUserId: typeof s.grantee_user_id === 'string' ? s.grantee_user_id : null,
-      granteeLabel:
-        s.scope_type === 'user'
-          ? nameMap.get(String(s.grantee_user_id || '')) || 'Teammate'
-          : roomMap.get(String(s.room_id || '')) || 'Group Chat',
-      roomId: typeof s.room_id === 'string' ? s.room_id : null,
-      grantedByName: String(s.granted_by_name_snapshot || 'Teammate'),
-      createdAt: String(s.created_at),
-    }));
+    const shares = shareList.map((s) => {
+      const scopeType = String(s.scope_type) as 'user' | 'room';
+      const granteeUserId = typeof s.grantee_user_id === 'string' ? s.grantee_user_id : null;
+      const grantedById = typeof s.granted_by === 'string' ? s.granted_by : null;
+      const grantorRole = grantedById ? (roleMap.get(grantedById) ?? null) : null;
+      const decision = canRevokeQuoteShare({
+        actorId: actor.userId,
+        actorRole: actor.role,
+        quote: qRow,
+        share: { scopeType, granteeUserId, grantorRole },
+      });
+      return {
+        id: String(s.id),
+        scopeType,
+        granteeUserId,
+        granteeLabel:
+          scopeType === 'user'
+            ? nameMap.get(String(granteeUserId || '')) || 'Teammate'
+            : roomMap.get(String(s.room_id || '')) || 'Group Chat',
+        roomId: typeof s.room_id === 'string' ? s.room_id : null,
+        grantedByName: String(s.granted_by_name_snapshot || 'Teammate'),
+        grantedByRole: grantorRole,
+        canRevoke: decision.allowed,
+        revokeBlockedReason: decision.reason ?? null,
+        createdAt: String(s.created_at),
+      };
+    });
 
     return c.json({ shares });
   } catch (err) {
@@ -1372,13 +1397,42 @@ quoteRoutes.delete('/:id/shares/:shareId', async (c) => {
 
     const { data: shareRow } = await adminDb
       .from('quote_read_shares')
-      .select('id, scope_type, grantee_user_id, room_id, revoked_at')
+      .select('id, scope_type, grantee_user_id, room_id, granted_by, revoked_at')
       .eq('id', shareId)
       .eq('quote_id', quoteId)
       .maybeSingle();
 
     if (!shareRow || shareRow.revoked_at) {
       return c.json({ error: 'Active share not found' }, 404);
+    }
+
+    let grantorRole: UserRole | null = null;
+    if (typeof shareRow.granted_by === 'string') {
+      const { data: grantorProfile } = await adminDb
+        .from('profiles')
+        .select('role')
+        .eq('id', shareRow.granted_by)
+        .maybeSingle();
+      if (grantorProfile) {
+        grantorRole = normalizeUserRole(grantorProfile.role);
+      }
+    }
+
+    const revokeDecision = canRevokeQuoteShare({
+      actorId: actor.userId,
+      actorRole: actor.role,
+      quote: qRow,
+      share: {
+        scopeType: String(shareRow.scope_type) as 'user' | 'room',
+        granteeUserId: typeof shareRow.grantee_user_id === 'string' ? shareRow.grantee_user_id : null,
+        grantorRole,
+      },
+    });
+    if (!revokeDecision.allowed) {
+      return c.json(
+        { error: revokeDecision.reason || 'Access forbidden', code: revokeDecision.code },
+        403
+      );
     }
 
     const revokedAt = new Date().toISOString();
@@ -1388,22 +1442,25 @@ quoteRoutes.delete('/:id/shares/:shareId', async (c) => {
       .eq('id', shareId);
     if (revErr) throw revErr;
 
-    let affectedUserIds: string[] = [];
+    let candidateUserIds: string[] = [];
     if (shareRow.scope_type === 'user' && typeof shareRow.grantee_user_id === 'string') {
-      affectedUserIds = [shareRow.grantee_user_id];
+      candidateUserIds = [shareRow.grantee_user_id];
     } else if (shareRow.scope_type === 'room' && typeof shareRow.room_id === 'string') {
       const { data: mems } = await adminDb
         .from('chat_room_members')
         .select('user_id')
         .eq('room_id', shareRow.room_id)
         .is('left_at', null);
-      affectedUserIds = ((mems || []) as Array<{ user_id: string }>).map((m) => m.user_id);
+      candidateUserIds = ((mems || []) as Array<{ user_id: string }>).map((m) => m.user_id);
     }
 
-    if (affectedUserIds.length > 0) {
+    // Only evict users who truly lost all access (never evict owners, assignees, Admins, participants, or multi-share holders)
+    const evictedUserIds = await filterUsersLosingQuoteAccess(c.env, quoteId, candidateUserIds);
+
+    if (evictedUserIds.length > 0) {
       await pushRealtimeEvent(
         c.env,
-        { userIds: affectedUserIds },
+        { userIds: evictedUserIds },
         { type: 'quote_access_revoked', quoteId, roomId: typeof shareRow.room_id === 'string' ? shareRow.room_id : undefined }
       );
     }
@@ -1414,7 +1471,8 @@ quoteRoutes.delete('/:id/shares/:shareId', async (c) => {
       quoteId,
       shareId,
       actorUserId: actor.userId,
-      affectedCount: affectedUserIds.length,
+      candidateCount: candidateUserIds.length,
+      evictedCount: evictedUserIds.length,
     });
 
     return c.json({ success: true, revokedAt });

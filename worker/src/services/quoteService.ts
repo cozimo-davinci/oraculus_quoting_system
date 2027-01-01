@@ -22,6 +22,7 @@ import { AccessForbiddenError, assertAllowedSeries, getEffectiveAllowedSeries } 
 import { logJson, type Env } from '../env';
 import { computeAdminCompanyCost } from './costService';
 import { QuoteLockedError } from './lockService';
+import { canEditQuoteWithSeries, hasQuoteSeriesAccess } from './messaging/quoteSharePolicy';
 import { getActiveCatalog } from './vaultService';
 
 export type SaveQuotePayload = z.infer<typeof SaveQuotePayloadSchema>;
@@ -40,7 +41,7 @@ export interface HydratedQuoteResponse {
   assignedToName: string | null;
   canEdit: boolean;
   canDelete: boolean;
-  accessMode: 'admin' | 'owner' | 'assigned' | 'participant' | 'chat_readonly';
+  accessMode: 'admin' | 'owner' | 'assigned' | 'participant' | 'chat_readonly' | 'series_readonly';
   sharedByName?: string | null;
   companyCost?: CompanyCostBreakdown;
 }
@@ -386,7 +387,7 @@ export const QuoteService = {
         ...summaryRow,
         created_by_name: nameMap.get(createdBy) ?? null,
         assigned_to_name: nameMap.get(assignedTo) ?? null,
-        can_edit: isAdmin || createdBy === actor.userId || assignedTo === actor.userId,
+        can_edit: canEditQuoteWithSeries(actor, { createdBy, assignedTo }, seriesList),
         can_delete: isAdmin || createdBy === actor.userId,
         series_list: seriesList,
         product_previews: productPreviews,
@@ -421,19 +422,24 @@ export const QuoteService = {
     const isAdmin = hasRoleAtLeast(actor.role, 'admin');
     const isOwner = normalized.createdBy === actor.userId;
     const isAssigned = normalized.assignedTo === actor.userId;
-    const canEdit = isAdmin || isOwner || isAssigned;
+    const quoteSeriesList = repriced.options.map((o) => o.config.activeSeries);
+    const hasNativeEdit = isAdmin || isOwner || isAssigned;
+    const seriesAllowed = hasQuoteSeriesAccess(actor, quoteSeriesList);
+    const canEdit = hasNativeEdit && seriesAllowed;
     const canDelete = isAdmin || isOwner;
 
-    let accessMode: HydratedQuoteResponse['accessMode'] = isAdmin
-      ? 'admin'
-      : isOwner
-        ? 'owner'
-        : isAssigned
-          ? 'assigned'
-          : 'participant';
+    let accessMode: HydratedQuoteResponse['accessMode'] = canEdit
+      ? isAdmin
+        ? 'admin'
+        : isOwner
+          ? 'owner'
+          : 'assigned'
+      : hasNativeEdit && !seriesAllowed
+        ? 'series_readonly'
+        : 'participant';
     let sharedByName: string | null = null;
 
-    if (!canEdit) {
+    if (!hasNativeEdit) {
       const adminDb = createAdminSupabase(env);
       const { data: partRow } = await adminDb
         .from('quote_participants')
@@ -815,8 +821,6 @@ export const QuoteService = {
 
     const createdBy = String(data.created_by || data.user_id || '');
     const assignedTo = String(data.assigned_to || data.user_id || '');
-    const isAdmin = hasRoleAtLeast(actor.role, 'admin');
-    const canEdit = isAdmin || createdBy === actor.userId || assignedTo === actor.userId;
 
     const rawOptions = Array.isArray(data.options) ? (data.options as Array<Record<string, unknown>>) : [];
     const seriesSet = new Set<'Capri' | 'Amalfi'>();
@@ -829,10 +833,12 @@ export const QuoteService = {
       seriesSet.add(data.series);
     }
 
+    const requiredSeries = Array.from(seriesSet);
+    const canEdit = canEditQuoteWithSeries(actor, { createdBy, assignedTo }, requiredSeries);
     const nameMap = await fetchProfileDisplayNames(env, [createdBy, assignedTo]);
     return {
       canEdit,
-      requiredSeries: Array.from(seriesSet),
+      requiredSeries,
       createdBy,
       createdByName: nameMap.get(createdBy) ?? null,
       assignedTo,

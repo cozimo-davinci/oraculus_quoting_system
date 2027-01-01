@@ -21,6 +21,10 @@ export interface Env {
   API_RATE_LIMITER?: RateLimitBinding;
   API_READ_RATE_LIMITER?: RateLimitBinding;
   PRESENCE_RATE_LIMITER?: RateLimitBinding;
+  CHAT_RATE_LIMITER?: RateLimitBinding;
+  CHAT_READ_RATE_LIMITER?: RateLimitBinding;
+  CHAT_MEDIA_BUCKET?: R2Bucket;
+  REALTIME_HUB?: DurableObjectNamespace;
   AI?: {
     run: (model: string, input: Record<string, unknown>) => Promise<Record<string, unknown>>;
   };
@@ -43,6 +47,7 @@ export interface Env {
   APP_ORIGIN?: string;
   ALLOWED_ORIGINS?: string;
   SUPPORT_MAX_UPLOAD_BYTES?: string;
+  EMAIL_OUTBOX_LIVE?: string;
 }
 
 export interface VerifiedJwtClaims {

@@ -844,3 +844,186 @@ export function extractQuoteSeriesList(row: Record<string, unknown>): string[] {
   }
   return list.length > 0 ? list : [normalized.series];
 }
+
+// ============================================================================
+// Internal Team Chat, Quote Read-Shares, Hybrid Inbox & Realtime Contracts
+// ============================================================================
+
+export const ChatCreateDmSchema = z.object({
+  targetUserId: z.string().uuid(),
+});
+
+export const ChatCreateGroupSchema = z.object({
+  name: z.string().trim().min(1).max(80),
+  memberIds: z.array(z.string().uuid()).min(1).max(50),
+});
+
+export const ChatUpdateGroupSchema = z.object({
+  name: z.string().trim().min(1).max(80).optional(),
+  addMemberIds: z.array(z.string().uuid()).max(50).optional(),
+  removeMemberId: z.string().uuid().optional(),
+  transferOwnerId: z.string().uuid().optional(),
+});
+
+export const ChatSendMessageSchema = z
+  .object({
+    body: z.string().trim().max(4000).optional().default(''),
+    replyToId: z.string().uuid().optional().nullable(),
+    attachmentIds: z.array(z.string().uuid()).max(6).optional().default([]),
+    mentionedUserIds: z.array(z.string().uuid()).max(25).optional().default([]),
+    quoteShare: z
+      .object({
+        quoteId: z.string().uuid(),
+        mode: z.enum(['live_card', 'pdf_snapshot']),
+        grantReadAccess: z.boolean().optional().default(false),
+        includePricing: z.boolean().optional().default(true),
+      })
+      .optional()
+      .nullable(),
+  })
+  .refine(
+    (d) => d.body.length > 0 || d.attachmentIds.length > 0 || Boolean(d.quoteShare),
+    { message: 'Message must include text, an attachment, or a shared quote' }
+  );
+
+export const ChatEditMessageSchema = z.object({
+  body: z.string().trim().min(1).max(4000),
+});
+
+export const ChatMarkReadSchema = z.object({
+  lastReadSeq: z.coerce.number().int().min(0).optional(),
+});
+
+export const ChatMuteRoomSchema = z.object({
+  mutedUntil: z.string().datetime().nullable(),
+});
+
+export const ChatAttachmentInitSchema = z.object({
+  roomId: z.string().uuid(),
+  fileName: z.string().trim().min(1).max(200),
+  mimeType: z.string().trim().min(3).max(120),
+  sizeBytes: z.coerce.number().int().min(1).max(10 * 1024 * 1024),
+  durationSec: z.coerce.number().min(0).max(300).optional().nullable(),
+});
+
+export const ChatTranslateSchema = z.object({
+  targetLang: SupportedLanguageCodeSchema,
+});
+
+export const QuoteReadShareGrantSchema = z.object({
+  scopeType: z.enum(['user', 'room']),
+  granteeUserId: z.string().uuid().optional(),
+  roomId: z.string().uuid().optional(),
+});
+
+export const NotificationPreferencesSchema = z.object({
+  inAppMentions: z.boolean().optional(),
+  inAppDms: z.boolean().optional(),
+  inAppQuoteEvents: z.boolean().optional(),
+  inAppAccountEvents: z.boolean().optional(),
+  inAppGlobalUpdates: z.boolean().optional(),
+  emailEnabled: z.boolean().optional(),
+  emailMentions: z.boolean().optional(),
+  emailDms: z.boolean().optional(),
+  emailQuoteEvents: z.boolean().optional(),
+  emailAccountEvents: z.boolean().optional(),
+  emailGlobalUpdates: z.boolean().optional(),
+});
+
+export type NotificationCategory =
+  | 'mention'
+  | 'dm'
+  | 'support'
+  | 'quote_assigned'
+  | 'quote_updated'
+  | 'quote_pdf'
+  | 'quote_shared'
+  | 'account_access'
+  | 'system';
+
+export type ActivityCategory =
+  | 'vault_updated'
+  | 'announcement'
+  | 'quote_created'
+  | 'quote_updated'
+  | 'quote_assigned'
+  | 'quote_pdf'
+  | 'quote_shared'
+  | 'user_created'
+  | 'user_updated'
+  | 'user_disabled';
+
+export interface NotificationPreferencesDTO {
+  inAppMentions: boolean;
+  inAppDms: boolean;
+  inAppQuoteEvents: boolean;
+  inAppAccountEvents: boolean;
+  inAppGlobalUpdates: boolean;
+  emailEnabled: boolean;
+  emailMentions: boolean;
+  emailDms: boolean;
+  emailQuoteEvents: boolean;
+  emailAccountEvents: boolean;
+  emailGlobalUpdates: boolean;
+}
+
+export interface ChatDirectoryUser {
+  id: string;
+  email: string;
+  fullName: string | null;
+  firstName: string;
+  role: UserRole;
+  allowedSeries: ActiveDoorSeries[];
+  isActive: boolean;
+}
+
+export interface ChatQuoteCardDTO {
+  quoteId: string;
+  shareId: string | null;
+  accessible: boolean;
+  revoked: boolean;
+  canEdit: boolean;
+  grantedByName: string | null;
+  quoteName: string | null;
+  shortId: string | null;
+  customerName: string | null;
+  total: number | null;
+  optionCount: number;
+  seriesList: string[];
+  updatedAt: string | null;
+  productPreviews: QuoteProductPreviewItem[];
+}
+
+export interface ChatAttachmentDTO {
+  id: string;
+  messageId: string | null;
+  fileName: string;
+  mimeType: string;
+  kind: 'image' | 'pdf' | 'file' | 'audio';
+  sizeBytes: number;
+  durationSec: number | null;
+  transcriptText: string | null;
+  detectedLang: string | null;
+  contentUrl: string;
+  createdAt: string;
+}
+
+export interface RealtimeHubEvent {
+  type:
+    | 'chat_message'
+    | 'chat_message_updated'
+    | 'chat_room_updated'
+    | 'notification_new'
+    | 'activity_new'
+    | 'support_updated'
+    | 'quote_access_revoked'
+    | 'session_policy_changed'
+    | 'force_disconnect'
+    | 'pong';
+  roomId?: string;
+  quoteId?: string;
+  messageId?: string;
+  seq?: number;
+  reason?: string;
+  ts: string;
+}

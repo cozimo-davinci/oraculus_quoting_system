@@ -19,6 +19,8 @@ import {
   createAdminSupabase,
   fetchUserProfile,
 } from '../auth/session';
+import { pushRealtimeEvent } from '../realtime/client';
+import { emitPersonalNotification } from '../services/notificationService';
 
 export const supportRoutes = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
@@ -927,6 +929,64 @@ supportRoutes.post('/messages', async (c) => {
       attachmentCount: verifiedAttachments.length,
       actualBytes: verifiedAttachments.reduce((s, a) => s + Number(a.actualSize || 0), 0),
     });
+
+    // Notify opposite side in real time & record Personal Inbox alert (without double-counting Support badge)
+    const senderName = extractFirstName(actor.fullName ?? null, actor.email, actor.role);
+    const snippet = parsed.body.trim().slice(0, 140) || 'Sent an attachment';
+    const notifySupport = (async () => {
+      if (actor.role === 'sysadmin' && threadUserId !== actor.userId) {
+        await Promise.all([
+          pushRealtimeEvent(c.env, { userIds: [threadUserId, actor.userId] }, { type: 'support_updated' }),
+          emitPersonalNotification(c.env, {
+            recipientUserId: threadUserId,
+            actorUserId: actor.userId,
+            actorName: senderName,
+            category: 'support',
+            title: `Support reply from ${senderName}`,
+            body: snippet,
+            deepLink: '/support',
+            entityType: 'support',
+            entityId: threadUserId,
+            coalesceKey: `support:${threadUserId}`,
+            countsTowardBadge: false,
+            coalesceWindowSeconds: 600,
+          }),
+        ]);
+      } else {
+        const { data: sysadmins } = await adminDb
+          .from('profiles')
+          .select('id')
+          .eq('role', 'sysadmin')
+          .is('disabled_at', null);
+        const sysIds = ((sysadmins || []) as Array<{ id: string }>)
+          .map((s) => s.id)
+          .filter((sid) => sid !== actor.userId);
+        if (sysIds.length > 0) {
+          await pushRealtimeEvent(c.env, { userIds: [...sysIds, actor.userId] }, { type: 'support_updated' });
+          for (const sid of sysIds) {
+            await emitPersonalNotification(c.env, {
+              recipientUserId: sid,
+              actorUserId: actor.userId,
+              actorName: senderName,
+              category: 'support',
+              title: `Support message from ${senderName}`,
+              body: snippet,
+              deepLink: '/support',
+              entityType: 'support',
+              entityId: threadUserId,
+              coalesceKey: `support:${threadUserId}`,
+              countsTowardBadge: false,
+              coalesceWindowSeconds: 600,
+            });
+          }
+        }
+      }
+    })();
+    try {
+      c.executionCtx.waitUntil(notifySupport);
+    } catch {
+      await notifySupport;
+    }
 
     return c.json({ message: inserted }, 201);
   } catch (err) {

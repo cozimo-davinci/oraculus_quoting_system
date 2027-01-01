@@ -10,10 +10,14 @@ import { quoteRoutes } from './routes/quotes';
 import { addressRoutes } from './routes/address';
 import { adminUserRoutes } from './routes/adminUsers';
 import { supportRoutes } from './routes/support';
+import { chatRoutes } from './routes/chat';
+import { inboxRoutes } from './routes/inbox';
+import { realtimeRoutes } from './routes/realtime';
 import { catalogPublicRoutes, adminVaultRoutes } from './routes/vault';
 import { whisperRoutes } from './ai/whisper';
 import { agentRoutes } from './ai/agent';
 import { runSupabaseKeepalive } from './services/keepalive';
+import { processOfflineEmailDigests } from './services/notificationService';
 import { getActiveCatalog, getCachedCatalogVersion } from './services/vaultService';
 
 const app = new Hono<{ Bindings: Env; Variables: AppVariables }>();
@@ -80,8 +84,8 @@ app.use('/api/*', async (c, next) => {
     },
     credentials: true,
     allowMethods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key', 'X-Quote-Session-Id', 'X-Quote-Lock-Epoch'],
-    exposeHeaders: ['X-Catalog-Version', 'X-Request-Id', 'X-Idempotent-Replay'],
+    allowHeaders: ['Content-Type', 'Authorization', 'Idempotency-Key', 'X-Quote-Session-Id', 'X-Quote-Lock-Epoch', 'Range'],
+    exposeHeaders: ['X-Catalog-Version', 'X-Request-Id', 'X-Idempotent-Replay', 'Content-Range', 'Accept-Ranges'],
   });
   return middleware(c, next);
 });
@@ -120,8 +124,10 @@ app.use('/api/*', async (c, next) => {
   const subject = verified ? `u:${verified.userId}` : `ip:${ip}`;
 
   const isPresenceRoute =
-    path.startsWith('/api/quotes/') &&
-    (path.endsWith('/presence') || path.endsWith('/lock') || path.endsWith('/leave'));
+    (path.startsWith('/api/quotes/') &&
+      (path.endsWith('/presence') || path.endsWith('/lock') || path.endsWith('/leave'))) ||
+    path === '/api/inbox/heartbeat' ||
+    path.startsWith('/api/realtime/');
 
   if (isPresenceRoute) {
     const ok = await enforceRateLimit(c.env.PRESENCE_RATE_LIMITER, `pres:${subject}`, 120);
@@ -139,7 +145,7 @@ app.use('/api/*', async (c, next) => {
     }
   } else if (
     (path.startsWith('/api/ai/') && !isRead) ||
-    (path.startsWith('/api/support/') && path.endsWith('/translate') && !isRead)
+    ((path.startsWith('/api/support/') || path.startsWith('/api/chat/')) && path.endsWith('/translate') && !isRead)
   ) {
     const ok = await enforceRateLimit(c.env.AI_RATE_LIMITER, `ai:${subject}`, 30);
     if (!ok) {
@@ -153,6 +159,22 @@ app.use('/api/*', async (c, next) => {
       c.header('Retry-After', '30');
       c.header('X-RateLimit-Limit', '20');
       return c.json({ error: 'Too many attachment upload requests. Please slow down.' }, 429);
+    }
+  } else if (path.startsWith('/api/chat/') || path.startsWith('/api/inbox/')) {
+    if (isRead) {
+      const ok = await enforceRateLimit(c.env.CHAT_READ_RATE_LIMITER, `chat_r:${subject}`, 240);
+      if (!ok) {
+        c.header('Retry-After', '10');
+        c.header('X-RateLimit-Limit', '240');
+        return c.json({ error: 'Too many chat/inbox reads. Please slow down.' }, 429);
+      }
+    } else {
+      const ok = await enforceRateLimit(c.env.CHAT_RATE_LIMITER, `chat_w:${subject}`, 120);
+      if (!ok) {
+        c.header('Retry-After', '15');
+        c.header('X-RateLimit-Limit', '120');
+        return c.json({ error: 'Too many chat/inbox actions. Please slow down.' }, 429);
+      }
     }
   } else if (path.startsWith('/api/address/')) {
     const ok = await enforceRateLimit(c.env.ADDRESS_RATE_LIMITER, `addr:${subject}`, 40);
@@ -198,6 +220,14 @@ app.use('/api/quotes/*', async (c, next) => {
   return bodyLimit({ maxSize, onError: onBodyTooLarge })(c, next);
 });
 app.use('/api/support/*', bodyLimit({ maxSize: 64 * 1024, onError: onBodyTooLarge }));
+app.use('/api/chat/*', async (c, next) => {
+  if (c.req.method.toUpperCase() === 'PUT' && c.req.path.endsWith('/upload')) {
+    return bodyLimit({ maxSize: 11 * 1024 * 1024, onError: onBodyTooLarge })(c, next);
+  }
+  return bodyLimit({ maxSize: 64 * 1024, onError: onBodyTooLarge })(c, next);
+});
+app.use('/api/inbox/*', bodyLimit({ maxSize: 32 * 1024, onError: onBodyTooLarge }));
+app.use('/api/realtime/*', bodyLimit({ maxSize: 8 * 1024, onError: onBodyTooLarge }));
 app.use('/api/admin/*', bodyLimit({ maxSize: 512 * 1024, onError: onBodyTooLarge }));
 app.use('/api/ai/transcribe', bodyLimit({ maxSize: 12 * 1024 * 1024, onError: onBodyTooLarge }));
 app.use('/api/ai/*', async (c, next) => {
@@ -223,6 +253,9 @@ app.route('/api/quotes', quoteRoutes);
 app.route('/api/address', addressRoutes);
 app.route('/api/admin/users', adminUserRoutes);
 app.route('/api/support', supportRoutes);
+app.route('/api/chat', chatRoutes);
+app.route('/api/inbox', inboxRoutes);
+app.route('/api/realtime', realtimeRoutes);
 app.route('/api/catalog', catalogPublicRoutes);
 app.route('/api/admin/vault', adminVaultRoutes);
 
@@ -242,10 +275,20 @@ app.all('*', async (c) => {
 });
 
 export { QuoteAgentWorkflow } from './ai/workflow';
+export { WorkspaceRealtimeHub } from './realtime/hub';
 
 export default {
   fetch: app.fetch,
   async scheduled(controller: ScheduledController, env: Env, ctx: ExecutionContext) {
-    ctx.waitUntil(runSupabaseKeepalive(env, controller.cron));
+    if (controller.cron === '*/5 * * * *') {
+      ctx.waitUntil(processOfflineEmailDigests(env, controller.cron));
+      return;
+    }
+    ctx.waitUntil(
+      Promise.all([
+        runSupabaseKeepalive(env, controller.cron),
+        processOfflineEmailDigests(env, controller.cron),
+      ])
+    );
   },
 };

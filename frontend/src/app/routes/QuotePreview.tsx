@@ -24,6 +24,7 @@ import {
 } from 'lucide-react';
 import API from '@/services/api';
 import { readPdfOptionSelection } from '@/lib/lineItemClipboard';
+import { QUOTE_REVOKED_EVENT } from '@/hooks/useRealtimeHub';
 
 interface HydratedQuoteState {
   quoteId: string;
@@ -42,6 +43,9 @@ interface HydratedQuoteState {
   priceDelta: number;
   catalogChanged: boolean;
   assignedToName: string | null;
+  canEdit: boolean;
+  accessMode?: string;
+  sharedByName?: string | null;
   options: PricedOptionTab[];
 }
 
@@ -238,6 +242,22 @@ export default function QuotePreview() {
 
   const iframeRef = useRef<HTMLIFrameElement>(null);
 
+  useEffect(() => {
+    const onRevoked = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ quoteId?: string }>).detail;
+      if (detail?.quoteId && detail.quoteId === quoteId) {
+        setPdfBlobUrl((prev) => {
+          if (prev) URL.revokeObjectURL(prev);
+          return null;
+        });
+        setHydrated(null);
+        setError('Your read-only access to this quote was revoked.');
+      }
+    };
+    window.addEventListener(QUOTE_REVOKED_EVENT, onRevoked);
+    return () => window.removeEventListener(QUOTE_REVOKED_EVENT, onRevoked);
+  }, [quoteId]);
+
   const setPricingMode = (withPricing: boolean) => {
     if (withPricing === includePricing) return;
     const next = new URLSearchParams(searchParams);
@@ -295,6 +315,9 @@ export default function QuotePreview() {
         priceDelta: Number(d.priceDelta || 0),
         catalogChanged: Boolean(d.catalogChanged),
         assignedToName: typeof d.assignedToName === 'string' ? d.assignedToName : null,
+        canEdit: d.canEdit !== false,
+        accessMode: typeof d.accessMode === 'string' ? d.accessMode : undefined,
+        sharedByName: typeof d.sharedByName === 'string' ? d.sharedByName : null,
         options: Array.isArray(d.options) ? (d.options as PricedOptionTab[]) : [],
       });
     } catch (err: unknown) {
@@ -692,7 +715,7 @@ export default function QuotePreview() {
             className="h-8 lg:h-9 text-xs sm:text-sm"
           >
             <Pencil className="w-3.5 h-3.5 sm:w-4 sm:h-4 mr-1.5" />
-            <span>Edit</span>
+            <span>{hydrated && !hydrated.canEdit ? 'View Read-Only' : 'Edit'}</span>
           </Button>
           <Button
             variant="outline"

@@ -22,6 +22,8 @@ const QuotePreview = lazyWithRetry(routeLoaders.quotePreview);
 const AiAssistant = lazyWithRetry(routeLoaders.aiAssistant);
 const Profile = lazyWithRetry(routeLoaders.profile);
 const Support = lazyWithRetry(routeLoaders.support);
+const TeamChat = lazyWithRetry(routeLoaders.chat);
+const Inbox = lazyWithRetry(routeLoaders.inbox);
 
 // Start fetching the current route's JS chunk immediately in parallel with GET /api/auth/me
 if (typeof window !== 'undefined') {
@@ -83,6 +85,10 @@ const router = createBrowserRouter([
                   { path: '/profile', element: <LazyPage><Profile /></LazyPage> },
                   { path: '/profile/:section', element: <LazyPage><Profile /></LazyPage> },
                   { path: '/support', element: <LazyPage><Support /></LazyPage> },
+                  { path: '/chat', element: <LazyPage><TeamChat /></LazyPage> },
+                  { path: '/chat/:channelId', element: <LazyPage><TeamChat /></LazyPage> },
+                  { path: '/inbox', element: <Navigate to="/inbox/personal" replace /> },
+                  { path: '/inbox/:tab', element: <LazyPage><Inbox /></LazyPage> },
                   { path: '/', element: <Navigate to="/dashboard" replace /> },
                   {
                     element: <ProtectedRoute requiredRole="admin" />,

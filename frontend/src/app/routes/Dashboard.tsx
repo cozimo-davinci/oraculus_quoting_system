@@ -139,6 +139,7 @@ export default function Dashboard() {
     const [draftsOnly, setDraftsOnly] = useState(false);
     const [dateFilter, setDateFilter] = useState('');
     const [ownerFilter, setOwnerFilter] = useState('');
+    const [sharedWithMe, setSharedWithMe] = useState(false);
     const [sortBy, setSortBy] = useState<SortBy>('updated_at');
     const [sortDir, setSortDir] = useState<SortDir>('desc');
     const [currentPage, setCurrentPage] = useState(1);
@@ -166,6 +167,7 @@ export default function Dashboard() {
 
     const activeFilterCount =
         (draftsOnly ? 1 : 0) +
+        (sharedWithMe ? 1 : 0) +
         (dateFilter ? 1 : 0) +
         (ownerFilter ? 1 : 0);
 
@@ -173,6 +175,7 @@ export default function Dashboard() {
 
     const resetAllFilters = () => {
         setDraftsOnly(false);
+        setSharedWithMe(false);
         setDateFilter('');
         setOwnerFilter('');
         setSearchTerm('');
@@ -200,6 +203,7 @@ export default function Dashboard() {
             page: currentPage,
             limit: itemsPerPage,
             status: draftsOnly ? 'draft' : 'all',
+            sharedWithMe,
             date: dateFilter,
             owner: ownerFilter,
             search: debouncedSearch.trim(),
@@ -220,6 +224,7 @@ export default function Dashboard() {
                     limit: itemsPerPage,
                     // Always pass explicit status ('all' or 'draft') so backend default 'saved' never hides drafts
                     status: draftsOnly ? 'draft' : 'all',
+                    sharedWithMe: sharedWithMe ? 'true' : undefined,
                     date: dateFilter || undefined,
                     userId: ownerFilter || undefined,
                     search: debouncedSearch.trim() || undefined,
@@ -528,6 +533,23 @@ export default function Dashboard() {
                         }`}
                     >
                         <span>Drafts only</span>
+                    </button>
+
+                    {/* Shared With Me Toggle */}
+                    <button
+                        type="button"
+                        onClick={() => {
+                            setSharedWithMe((prev) => !prev);
+                            setCurrentPage(1);
+                        }}
+                        aria-pressed={sharedWithMe}
+                        className={`inline-flex items-center justify-center gap-1.5 h-9 rounded-xl border px-3 text-xs font-semibold transition-colors cursor-pointer ${
+                            sharedWithMe
+                                ? 'border-primary/50 bg-primary/15 text-primary'
+                                : 'border-border bg-card text-muted-foreground hover:text-foreground hover:bg-accent/50'
+                        }`}
+                    >
+                        <span>Shared with me</span>
                     </button>
 
                     {(activeFilterCount > 0 || searchTerm.trim() || hasCustomSort) && (

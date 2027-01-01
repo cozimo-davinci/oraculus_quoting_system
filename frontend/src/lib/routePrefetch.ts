@@ -9,6 +9,8 @@ export const routeLoaders = {
   aiAssistant: () => import('@/app/routes/AiAssistant'),
   profile: () => import('@/app/routes/Profile'),
   support: () => import('@/app/routes/Support'),
+  chat: () => import('@/app/routes/Chat'),
+  inbox: () => import('@/app/routes/Inbox'),
 } as const;
 
 type RouteLoaderKey = keyof typeof routeLoaders;
@@ -19,6 +21,8 @@ function matchLoaderKey(pathname: string): RouteLoaderKey | null {
   if (pathname === '/' || pathname.startsWith('/dashboard')) return 'dashboard';
   if (pathname.startsWith('/admin/vault')) return 'productVault';
   if (pathname.startsWith('/support')) return 'support';
+  if (pathname.startsWith('/chat')) return 'chat';
+  if (pathname.startsWith('/inbox')) return 'inbox';
   if (pathname.startsWith('/calculator')) return 'calculator';
   if (pathname.startsWith('/assistant')) return 'aiAssistant';
   if (pathname.startsWith('/all-users')) return 'allUsers';

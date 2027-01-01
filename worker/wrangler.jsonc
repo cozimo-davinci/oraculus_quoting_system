@@ -52,6 +52,36 @@
       "name": "PRESENCE_RATE_LIMITER",
       "namespace_id": "1007",
       "simple": { "limit": 120, "period": 60 }
+    },
+    {
+      "name": "CHAT_RATE_LIMITER",
+      "namespace_id": "1008",
+      "simple": { "limit": 120, "period": 60 }
+    },
+    {
+      "name": "CHAT_READ_RATE_LIMITER",
+      "namespace_id": "1009",
+      "simple": { "limit": 240, "period": 60 }
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "CHAT_MEDIA_BUCKET",
+      "bucket_name": "oraculus-chat-media"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "REALTIME_HUB",
+        "class_name": "WorkspaceRealtimeHub"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["WorkspaceRealtimeHub"]
     }
   ],
   "assets": {
@@ -71,7 +101,7 @@
     }
   ],
   "triggers": {
-    "crons": ["0 9 * * *"]
+    "crons": ["0 9 * * *", "*/5 * * * *"]
   },
   "vars": {
     "AI_PROVIDER": "workers-ai",

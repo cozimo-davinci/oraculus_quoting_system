@@ -1,8 +1,8 @@
 import type { LucideIcon } from 'lucide-react';
-import { Globe, LifeBuoy, Palette, User as UserIcon } from 'lucide-react';
+import { Bell, Globe, LifeBuoy, Palette, User as UserIcon } from 'lucide-react';
 import type { UserRole } from '@sliding-doors/shared';
 
-export type ProfileSectionId = 'account' | 'appearance' | 'language';
+export type ProfileSectionId = 'account' | 'appearance' | 'language' | 'notifications';
 
 export type SettingsGroupId = 'general' | 'preferences' | 'help';
 
@@ -58,15 +58,23 @@ export const SETTINGS_NAV_ITEMS: SettingsNavItem[] = [
     id: 'language',
     group: 'preferences',
     label: 'Language',
-    description: 'Preferred language for Support Chat translations',
+    description: 'Preferred language for Team Chat and Support translations',
     path: '/profile/language',
     icon: Globe,
+  },
+  {
+    id: 'notifications',
+    group: 'preferences',
+    label: 'Notifications',
+    description: 'In-app Inbox rules and 30-minute offline email alerts',
+    path: '/profile/notifications',
+    icon: Bell,
   },
   {
     id: 'support',
     group: 'help',
     label: 'Support Chat',
-    sysAdminLabel: 'Support Inbox',
+    sysAdminLabel: 'Support Queue',
     description: 'Message SysAdmin or manage team support threads',
     path: '/support',
     icon: LifeBuoy,
@@ -78,6 +86,7 @@ export const VALID_PROFILE_SECTIONS = new Set<ProfileSectionId>([
   'account',
   'appearance',
   'language',
+  'notifications',
 ]);
 
 export function isProfileSectionId(value: string | undefined | null): value is ProfileSectionId {

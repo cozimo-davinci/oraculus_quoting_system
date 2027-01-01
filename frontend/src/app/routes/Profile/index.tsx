@@ -16,6 +16,7 @@ import {
 import { AccountSettings, RoleBadge } from './modules/AccountSettings';
 import { AppearanceSettings } from './modules/AppearanceSettings';
 import { LanguageSettings } from './modules/LanguageSettings';
+import { NotificationSettings } from './modules/NotificationSettings';
 
 function renderSectionModule(section: ProfileSectionId) {
   switch (section) {
@@ -23,6 +24,8 @@ function renderSectionModule(section: ProfileSectionId) {
       return <AppearanceSettings />;
     case 'language':
       return <LanguageSettings />;
+    case 'notifications':
+      return <NotificationSettings />;
     case 'account':
     default:
       return <AccountSettings />;
@@ -42,7 +45,7 @@ export default function Profile() {
   if (legacyTab === 'support') {
     return <Navigate to="/support" replace />;
   }
-  if (legacyTab === 'language' || legacyTab === 'appearance' || legacyTab === 'account') {
+  if (legacyTab === 'language' || legacyTab === 'appearance' || legacyTab === 'account' || legacyTab === 'notifications') {
     return <Navigate to={`/profile/${legacyTab}`} replace />;
   }
 
@@ -68,6 +71,7 @@ export default function Profile() {
     if (id === 'account') return user.fullName?.trim() || 'Add name';
     if (id === 'appearance') return themeLabel;
     if (id === 'language') return preferredLangLabel;
+    if (id === 'notifications') return 'Rules & email';
     return null;
   };
 

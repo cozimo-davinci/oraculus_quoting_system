@@ -22,6 +22,7 @@ import {
   Loader2,
   Check,
   DollarSign,
+  Share2,
 } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { WindowCloseButton } from '@/components/ui/window-action-button';
@@ -50,6 +51,7 @@ interface CalculatorHeaderProps {
   onOpenNewQuote: () => void;
   onDuplicateQuote?: () => void;
   onOpenReassign?: () => void;
+  onOpenManageShares?: () => void;
   onOpenPreviousQuotes: () => void;
   onOpenSeriesModal: () => void;
   onOpenRemovalModal: () => void;
@@ -77,6 +79,7 @@ export function CalculatorHeader({
   onOpenNewQuote,
   onDuplicateQuote,
   onOpenReassign,
+  onOpenManageShares,
   onOpenPreviousQuotes,
   onOpenSeriesModal,
   onOpenRemovalModal,
@@ -307,6 +310,8 @@ export function CalculatorHeader({
           <Button
             size="sm"
             variant={isAiDrawerOpen ? 'default' : 'outline'}
+            disabled={!canEdit}
+            title={!canEdit ? 'Dalibor editing is disabled in read-only mode' : 'Toggle Dalibor'}
             onClick={onToggleAiDrawer}
             className="h-8 sm:h-9 px-2 sm:px-3"
             aria-label="Toggle Dalibor"
@@ -340,7 +345,7 @@ export function CalculatorHeader({
                 >
                   <FilePlus className="w-4 h-4 text-primary" /> New Quote
                 </DropdownMenu.Item>
-                {onDuplicateQuote && (
+                {onDuplicateQuote && canEdit && (
                   <DropdownMenu.Item
                     disabled={isDuplicating || isSaving}
                     onSelect={onDuplicateQuote}
@@ -352,6 +357,14 @@ export function CalculatorHeader({
                       <Copy className="w-4 h-4 text-primary" />
                     )}
                     Duplicate Quote
+                  </DropdownMenu.Item>
+                )}
+                {onOpenManageShares && canEdit && (
+                  <DropdownMenu.Item
+                    onSelect={onOpenManageShares}
+                    className="flex items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium cursor-pointer outline-none hover:bg-accent focus:bg-accent"
+                  >
+                    <Share2 className="w-4 h-4 text-primary" /> Manage Shared Access
                   </DropdownMenu.Item>
                 )}
                 {onOpenReassign && effectiveCanEdit && (

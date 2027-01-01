@@ -17,6 +17,9 @@ import {
   createAdminSupabase,
   invalidateProfileCache,
 } from '../auth/session';
+import { forceDisconnectUserSockets, pushRealtimeEvent } from '../realtime/client';
+import { emitGlobalActivity, emitPersonalNotification } from '../services/notificationService';
+import { extractFirstName } from '../services/messaging/textUtils';
 import { AccessForbiddenError, assertCanManageUserTarget, getEffectiveAllowedSeries } from '../auth/access';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -206,6 +209,33 @@ adminUserRoutes.patch('/:id/access', requireSysAdmin, async (c) => {
     if (updateErr) throw updateErr;
     invalidateProfileCache(id);
 
+    const actorName = extractFirstName(actor.fullName, actor.email, actor.role);
+    await Promise.all([
+      pushRealtimeEvent(c.env, { userIds: [id] }, { type: 'session_policy_changed' }),
+      emitPersonalNotification(c.env, {
+        recipientUserId: id,
+        actorUserId: actor.userId,
+        actorName,
+        category: 'account_access',
+        title: 'Product series access updated',
+        body: `Your assigned product series are now: ${normalized.join(', ')}.`,
+        deepLink: '/profile/account',
+        entityType: 'profile',
+        entityId: id,
+      }),
+      emitGlobalActivity(c.env, {
+        audience: 'admin',
+        category: 'user_updated',
+        actorUserId: actor.userId,
+        actorName,
+        title: `${actorName} updated product series access`,
+        body: `Assigned series: ${normalized.join(', ')}`,
+        deepLink: '/all-users',
+        entityType: 'profile',
+        entityId: id,
+      }),
+    ]);
+
     logJson('info', {
       requestId,
       event: 'sysadmin_user_access_updated',
@@ -278,6 +308,38 @@ adminUserRoutes.put('/:id', async (c) => {
       const { error } = await adminDb.from('profiles').upsert({ id, ...profileUpdates });
       if (error) return c.json({ error: 'Failed to update user profile' }, 500);
       invalidateProfileCache(id);
+
+      const actorName = extractFirstName(actor.fullName, actor.email, actor.role);
+      const changes: string[] = [];
+      if (role && role !== targetExistingRole) changes.push(`Role → ${role}`);
+      if (allowedSeries) changes.push(`Series → ${normalizeAllowedSeries(allowedSeries).join(', ')}`);
+      if (changes.length > 0) {
+        await Promise.all([
+          pushRealtimeEvent(c.env, { userIds: [id] }, { type: 'session_policy_changed' }),
+          emitPersonalNotification(c.env, {
+            recipientUserId: id,
+            actorUserId: actor.userId,
+            actorName,
+            category: 'account_access',
+            title: 'Account permissions updated',
+            body: changes.join(' · '),
+            deepLink: '/profile/account',
+            entityType: 'profile',
+            entityId: id,
+          }),
+          emitGlobalActivity(c.env, {
+            audience: 'admin',
+            category: 'user_updated',
+            actorUserId: actor.userId,
+            actorName,
+            title: `${actorName} updated user permissions`,
+            body: changes.join(' · '),
+            deepLink: '/all-users',
+            entityType: 'profile',
+            entityId: id,
+          }),
+        ]);
+      }
     }
 
     logJson('info', {
@@ -335,32 +397,79 @@ adminUserRoutes.delete('/:id', async (c) => {
       targetExistingRole,
     });
 
-    // M2: Check if user still owns quotes (FKs are NO ACTION); fail with clear guidance if quotes exist
-    const { count: quoteRefCount, error: refErr } = await adminDb
-      .from('quotes')
-      .select('id', { count: 'exact', head: true })
-      .or(`user_id.eq.${id},created_by.eq.${id},assigned_to.eq.${id}`);
+    // Check if user has quotes OR internal chat history/memberships; preserve history via soft-disable
+    const [{ count: quoteRefCount, error: refErr }, { count: chatMsgCount }, { data: memberRooms }] =
+      await Promise.all([
+        adminDb
+          .from('quotes')
+          .select('id', { count: 'exact', head: true })
+          .or(`user_id.eq.${id},created_by.eq.${id},assigned_to.eq.${id}`),
+        adminDb
+          .from('chat_messages')
+          .select('id', { count: 'exact', head: true })
+          .eq('sender_id', id),
+        adminDb
+          .from('chat_room_members')
+          .select('room_id')
+          .eq('user_id', id)
+          .is('left_at', null),
+      ]);
     if (refErr) throw refErr;
-    if ((quoteRefCount ?? 0) > 0) {
-      // Soft-ban auth account so existing quotes & audit history stay intact instead of failing with FK 23503
+
+    const activeGroupRoomIds = ((memberRooms || []) as Array<{ room_id: string }>).map((r) => r.room_id);
+    const hasHistoricalData = (quoteRefCount ?? 0) > 0 || (chatMsgCount ?? 0) > 0 || activeGroupRoomIds.length > 0;
+
+    if (hasHistoricalData) {
+      const disabledAt = new Date().toISOString();
       const { error: banErr } = await adminDb.auth.admin.updateUserById(id, {
         ban_duration: '876000h', // ~100 years
       });
       if (banErr) {
         return c.json({ error: banErr.message }, 400);
       }
-      await adminDb.from('quote_locks').delete().eq('holder_user_id', id);
+
+      await Promise.all([
+        adminDb.from('profiles').update({ disabled_at: disabledAt }).eq('id', id),
+        adminDb.from('quote_locks').delete().eq('holder_user_id', id),
+        adminDb
+          .from('chat_room_members')
+          .update({ left_at: disabledAt, member_role: 'member' })
+          .eq('user_id', id)
+          .is('left_at', null),
+      ]);
+
+      // Run deterministic group ownership succession so no group is orphaned
+      for (const rid of activeGroupRoomIds) {
+        await adminDb.rpc('promote_group_owner_if_needed', { p_room_id: rid });
+      }
+
       invalidateProfileCache(id);
+      await forceDisconnectUserSockets(c.env, id, 'Account deactivated');
+
+      const actorName = extractFirstName(actor.fullName, actor.email, actor.role);
+      await emitGlobalActivity(c.env, {
+        audience: 'admin',
+        category: 'user_disabled',
+        actorUserId: actor.userId,
+        actorName,
+        title: `${actorName} deactivated a user account`,
+        body: 'Historical quotes and chat messages were preserved.',
+        deepLink: '/all-users',
+        entityType: 'profile',
+        entityId: id,
+      });
+
       logJson('info', {
         requestId,
-        event: 'admin_user_disabled_with_quotes',
+        event: 'admin_user_disabled_preserving_history',
         actorUserId: actor.userId,
         actorRole: actor.role,
         targetUserId: id,
-        quoteRefCount,
+        quoteRefCount: quoteRefCount ?? 0,
+        chatMsgCount: chatMsgCount ?? 0,
       });
       return c.json({
-        message: `User disabled (retaining ${quoteRefCount} historical quote${quoteRefCount === 1 ? '' : 's'}).`,
+        message: 'User deactivated (historical quotes and chat messages preserved).',
         disabled: true,
       });
     }
@@ -370,6 +479,7 @@ adminUserRoutes.delete('/:id', async (c) => {
       return c.json({ error: error.message }, 400);
     }
     invalidateProfileCache(id);
+    await forceDisconnectUserSockets(c.env, id, 'Account deleted');
 
     logJson('info', {
       requestId,

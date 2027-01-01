@@ -28,7 +28,7 @@ export interface SupportPreviewableAttachment {
   id: string;
   fileName: string;
   mimeType: string;
-  kind: 'image' | 'pdf' | 'audio';
+  kind: 'image' | 'pdf' | 'file' | 'audio';
   sizeBytes: number;
   signedUrl: string | null;
 }

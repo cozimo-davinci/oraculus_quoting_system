@@ -10,6 +10,8 @@ import {
 import type { Env, AppVariables } from '../env';
 import { logJson } from '../env';
 import { requireAuth, requireSysAdmin } from '../auth/session';
+import { emitGlobalActivity } from '../services/notificationService';
+import { extractFirstName } from '../services/messaging/textUtils';
 import { getEffectiveAllowedSeries } from '../auth/access';
 import {
   VaultBadRequestError,
@@ -160,6 +162,19 @@ adminVaultRoutes.post('/publish', async (c) => {
       version: result.published.versionLabel,
     });
 
+    const actorName = extractFirstName(actor.fullName, actor.email, actor.role);
+    await emitGlobalActivity(c.env, {
+      audience: 'all',
+      category: 'vault_updated',
+      actorUserId: actor.userId,
+      actorName,
+      title: `Catalog ${result.published.versionLabel} published`,
+      body: parsed.changeSummary || 'Updated pricing & product catalog is now active.',
+      deepLink: '/dashboard',
+      entityType: 'catalog',
+      entityId: result.published.versionLabel,
+    });
+
     return c.json(result);
   } catch (err) {
     if (err instanceof VaultConflictError) {
@@ -250,6 +265,21 @@ adminVaultRoutes.put('/docs/:series/:topic', async (c) => {
       series: doc.series,
       topic: doc.topic,
     });
+
+    const actorName = extractFirstName(actor.fullName, actor.email, actor.role);
+    await emitGlobalActivity(c.env, {
+      audience: 'all',
+      seriesKey: doc.series,
+      category: 'vault_updated',
+      actorUserId: actor.userId,
+      actorName,
+      title: `${doc.series} documentation updated`,
+      body: `${doc.title || doc.topic} was updated by ${actorName}.`,
+      deepLink: '/dashboard',
+      entityType: 'vault_doc',
+      entityId: `${doc.series}:${doc.topic}`,
+    });
+
     return c.json({ doc });
   } catch (err) {
     if (err instanceof VaultBadRequestError) {

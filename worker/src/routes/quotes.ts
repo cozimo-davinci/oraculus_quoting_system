@@ -20,6 +20,10 @@ import { LockService, QuoteLockedError } from '../services/lockService';
 import { QuoteService } from '../services/quoteService';
 import { renderQuotePdfBytes } from '../services/pdfService';
 import { getActiveCatalog, VaultUnavailableError } from '../services/vaultService';
+import { emitGlobalActivity, emitPersonalNotification } from '../services/notificationService';
+import { pushRealtimeEvent } from '../realtime/client';
+import { extractFirstName } from '../services/messaging/textUtils';
+import { hasRoleAtLeast } from '@sliding-doors/shared';
 
 export const quoteRoutes = new Hono<{ Bindings: Env; Variables: AppVariables }>();
 
@@ -250,6 +254,7 @@ quoteRoutes.get('/', async (c) => {
       series,
       date,
       userId,
+      sharedWithMe: c.req.query('sharedWithMe') === 'true',
       sortBy,
       sortDir,
       requestId,
@@ -645,6 +650,50 @@ quoteRoutes.put('/:id', async (c) => {
     }
 
     c.header('X-Catalog-Version', updated.catalogVersion);
+
+    if (validated.status !== 'draft') {
+      const waitUntil = getWaitUntil(c);
+      const qRec = updated.quote as Record<string, unknown>;
+      const qName = String(qRec.quote_name || qRec.customer_name || `#${quoteId.slice(0, 8)}`);
+      const actorName = extractFirstName(actor.fullName, actor.email, actor.role);
+      const notifyTargets = Array.from(
+        new Set(
+          [String(qRec.created_by || ''), String(qRec.assigned_to || '')].filter(
+            (uid) => uid.length > 0 && uid !== actor.userId
+          )
+        )
+      );
+      const work = (async () => {
+        for (const uid of notifyTargets) {
+          await emitPersonalNotification(c.env, {
+            recipientUserId: uid,
+            actorUserId: actor.userId,
+            actorName,
+            category: 'quote_updated',
+            title: `${actorName} updated "${qName}"`,
+            body: `New total: $${updated.grandTotal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+            deepLink: `/calculator?quoteId=${quoteId}`,
+            entityType: 'quote',
+            entityId: quoteId,
+            coalesceKey: `quote_updated:${quoteId}:${actor.userId}`,
+            coalesceWindowSeconds: 600,
+          });
+        }
+        await emitGlobalActivity(c.env, {
+          audience: 'admin',
+          category: 'quote_updated',
+          actorUserId: actor.userId,
+          actorName,
+          title: `${actorName} saved "${qName}"`,
+          body: `Total $${updated.grandTotal.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`,
+          deepLink: `/calculator?quoteId=${quoteId}`,
+          entityType: 'quote',
+          entityId: quoteId,
+        });
+      })();
+      if (waitUntil) waitUntil(work);
+    }
+
     return c.json(responseBody);
   } catch (err) {
     if (claimedKey) {
@@ -879,6 +928,35 @@ quoteRoutes.post('/:id/reassign', async (c) => {
     const body = await c.req.json();
     const { targetUserId } = ReassignQuoteSchema.parse(body);
     const result = await QuoteService.reassignQuote(c.env, actor, quoteId, targetUserId);
+
+    const waitUntil = getWaitUntil(c);
+    const actorName = extractFirstName(actor.fullName, actor.email, actor.role);
+    const reassignWork = (async () => {
+      await emitPersonalNotification(c.env, {
+        recipientUserId: targetUserId,
+        actorUserId: actor.userId,
+        actorName,
+        category: 'quote_assigned',
+        title: `${actorName} assigned a quote to you`,
+        body: `Quote #${quoteId.slice(0, 8).toUpperCase()} is now assigned to you.`,
+        deepLink: `/calculator?quoteId=${quoteId}`,
+        entityType: 'quote',
+        entityId: quoteId,
+      });
+      await emitGlobalActivity(c.env, {
+        audience: 'admin',
+        category: 'quote_assigned',
+        actorUserId: actor.userId,
+        actorName,
+        title: `${actorName} reassigned quote #${quoteId.slice(0, 8).toUpperCase()}`,
+        body: `Assigned to ${result.assignedToName || 'a teammate'}.`,
+        deepLink: `/calculator?quoteId=${quoteId}`,
+        entityType: 'quote',
+        entityId: quoteId,
+      });
+    })();
+    if (waitUntil) waitUntil(reassignWork);
+
     return c.json({ success: true, ...result });
   } catch (err) {
     if (err instanceof AccessForbiddenError) {
@@ -992,6 +1070,48 @@ async function handleQuotePdfExport(
       .replace(/[^A-Za-z0-9_-]/g, '_')
       .slice(0, 60);
     const filePrefix = includePricing ? 'Quote' : 'TechSpecs';
+
+    if (!chunkOpts?.chunkIndex || chunkOpts.chunkIndex === 0) {
+      const waitUntil = getWaitUntil(c);
+      const actorName = extractFirstName(actor.fullName, actor.email, actor.role);
+      const qLabel = hydrated.quote.quoteName || hydrated.quote.customerName || `#${quoteId.slice(0, 8)}`;
+      const targets = Array.from(
+        new Set(
+          [hydrated.quote.createdBy, hydrated.quote.assignedTo].filter(
+            (uid) => uid && uid !== actor.userId
+          )
+        )
+      );
+      const pdfWork = (async () => {
+        for (const uid of targets) {
+          await emitPersonalNotification(c.env, {
+            recipientUserId: uid,
+            actorUserId: actor.userId,
+            actorName,
+            category: 'quote_pdf',
+            title: `${actorName} exported PDF for "${qLabel}"`,
+            body: includePricing ? 'Pricing PDF generated' : 'No-Pricing Tech Specs PDF generated',
+            deepLink: `/quote/preview/${quoteId}`,
+            entityType: 'quote',
+            entityId: quoteId,
+            coalesceKey: `quote_pdf:${quoteId}:${actor.userId}`,
+            coalesceWindowSeconds: 180,
+          });
+        }
+        await emitGlobalActivity(c.env, {
+          audience: 'admin',
+          category: 'quote_pdf',
+          actorUserId: actor.userId,
+          actorName,
+          title: `${actorName} exported PDF for "${qLabel}"`,
+          body: includePricing ? 'With pricing' : 'Without pricing',
+          deepLink: `/quote/preview/${quoteId}`,
+          entityType: 'quote',
+          entityId: quoteId,
+        });
+      })();
+      if (waitUntil) waitUntil(pdfWork);
+    }
 
     return new Response(pdfResponse.body, {
       status: 200,
@@ -1128,6 +1248,138 @@ quoteRoutes.post('/:id/leave', async (c) => {
     logJson('warn', { requestId: c.get('requestId'), event: 'quote_leave_failed', quoteId, message: (err as Error).message });
     return c.json({ success: false }, 200);
   }
+});
+
+// GET /api/quotes/:id/shares — list active revocable read-only shares for Manage Shared Access
+quoteRoutes.get('/:id/shares', async (c) => {
+  const actor = c.get('actor')!;
+  const quoteId = c.req.param('id');
+  const hydrated = await QuoteService.getQuoteHydrated(c.env, actor, quoteId);
+  if (!hydrated) return c.json({ error: 'Quote not found' }, 404);
+  if (!hydrated.canEdit) {
+    return c.json({ error: 'Only the quote owner, assignee, or an Admin can view shared access.' }, 403);
+  }
+
+  const adminDb = createAdminSupabase(c.env);
+  const { data: rows, error } = await adminDb
+    .from('quote_read_shares')
+    .select('id, scope_type, grantee_user_id, room_id, granted_by, granted_by_name_snapshot, created_at')
+    .eq('quote_id', quoteId)
+    .is('revoked_at', null)
+    .order('created_at', { ascending: false });
+  if (error) return c.json({ error: 'Failed to load quote shares' }, 500);
+
+  const shareList = (rows || []) as Array<Record<string, unknown>>;
+  const userIds = Array.from(
+    new Set(
+      shareList
+        .map((r) => (typeof r.grantee_user_id === 'string' ? r.grantee_user_id : null))
+        .filter((x): x is string => Boolean(x))
+    )
+  );
+  const roomIds = Array.from(
+    new Set(
+      shareList
+        .map((r) => (typeof r.room_id === 'string' ? r.room_id : null))
+        .filter((x): x is string => Boolean(x))
+    )
+  );
+
+  const [profilesRes, roomsRes] = await Promise.all([
+    userIds.length > 0
+      ? adminDb.from('profiles').select('id, full_name').in('id', userIds)
+      : Promise.resolve({ data: [] as Array<Record<string, unknown>> }),
+    roomIds.length > 0
+      ? adminDb.from('chat_rooms').select('id, name, type').in('id', roomIds)
+      : Promise.resolve({ data: [] as Array<Record<string, unknown>> }),
+  ]);
+
+  const nameMap = new Map<string, string>();
+  for (const p of (profilesRes.data || []) as Array<Record<string, unknown>>) {
+    nameMap.set(String(p.id), String(p.full_name || 'Teammate'));
+  }
+  const roomMap = new Map<string, string>();
+  for (const r of (roomsRes.data || []) as Array<Record<string, unknown>>) {
+    roomMap.set(String(r.id), r.type === 'group' ? String(r.name || 'Group Chat') : 'Direct Message');
+  }
+
+  const shares = shareList.map((s) => ({
+    id: String(s.id),
+    scopeType: String(s.scope_type) as 'user' | 'room',
+    granteeUserId: typeof s.grantee_user_id === 'string' ? s.grantee_user_id : null,
+    granteeLabel:
+      s.scope_type === 'user'
+        ? nameMap.get(String(s.grantee_user_id || '')) || 'Teammate'
+        : roomMap.get(String(s.room_id || '')) || 'Group Chat',
+    roomId: typeof s.room_id === 'string' ? s.room_id : null,
+    grantedByName: String(s.granted_by_name_snapshot || 'Teammate'),
+    createdAt: String(s.created_at),
+  }));
+
+  return c.json({ shares });
+});
+
+// DELETE /api/quotes/:id/shares/:shareId — soft-revoke read-only share & evict open viewers live
+quoteRoutes.delete('/:id/shares/:shareId', async (c) => {
+  const actor = c.get('actor')!;
+  const quoteId = c.req.param('id');
+  const shareId = c.req.param('shareId');
+
+  const hydrated = await QuoteService.getQuoteHydrated(c.env, actor, quoteId);
+  if (!hydrated) return c.json({ error: 'Quote not found' }, 404);
+  if (!hydrated.canEdit && !hasRoleAtLeast(actor.role, 'admin')) {
+    return c.json({ error: 'Only the quote owner, assignee, or an Admin can revoke shared access.' }, 403);
+  }
+
+  const adminDb = createAdminSupabase(c.env);
+  const { data: shareRow } = await adminDb
+    .from('quote_read_shares')
+    .select('id, scope_type, grantee_user_id, room_id, revoked_at')
+    .eq('id', shareId)
+    .eq('quote_id', quoteId)
+    .maybeSingle();
+
+  if (!shareRow || shareRow.revoked_at) {
+    return c.json({ error: 'Active share not found' }, 404);
+  }
+
+  const revokedAt = new Date().toISOString();
+  const { error: revErr } = await adminDb
+    .from('quote_read_shares')
+    .update({ revoked_at: revokedAt, revoked_by: actor.userId })
+    .eq('id', shareId);
+  if (revErr) return c.json({ error: 'Failed to revoke share' }, 500);
+
+  let affectedUserIds: string[] = [];
+  if (shareRow.scope_type === 'user' && typeof shareRow.grantee_user_id === 'string') {
+    affectedUserIds = [shareRow.grantee_user_id];
+  } else if (shareRow.scope_type === 'room' && typeof shareRow.room_id === 'string') {
+    const { data: mems } = await adminDb
+      .from('chat_room_members')
+      .select('user_id')
+      .eq('room_id', shareRow.room_id)
+      .is('left_at', null);
+    affectedUserIds = ((mems || []) as Array<{ user_id: string }>).map((m) => m.user_id);
+  }
+
+  if (affectedUserIds.length > 0) {
+    await pushRealtimeEvent(
+      c.env,
+      { userIds: affectedUserIds },
+      { type: 'quote_access_revoked', quoteId, roomId: typeof shareRow.room_id === 'string' ? shareRow.room_id : undefined }
+    );
+  }
+
+  logJson('info', {
+    requestId: c.get('requestId'),
+    event: 'quote_read_share_revoked',
+    quoteId,
+    shareId,
+    actorUserId: actor.userId,
+    affectedCount: affectedUserIds.length,
+  });
+
+  return c.json({ success: true, revokedAt });
 });
 
 // DELETE /api/quotes/:id — atomic fenced delete (enforces creator/admin permission + exclusive lock)

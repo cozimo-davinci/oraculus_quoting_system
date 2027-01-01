@@ -40,6 +40,8 @@ export interface HydratedQuoteResponse {
   assignedToName: string | null;
   canEdit: boolean;
   canDelete: boolean;
+  accessMode: 'admin' | 'owner' | 'assigned' | 'participant' | 'chat_readonly';
+  sharedByName?: string | null;
   companyCost?: CompanyCostBreakdown;
 }
 
@@ -208,6 +210,7 @@ export const QuoteService = {
       series?: string;
       date?: string;
       userId?: string;
+      sharedWithMe?: boolean;
       sortBy?: QuoteSortField;
       sortDir?: QuoteSortDir;
       requestId?: string;
@@ -228,7 +231,53 @@ export const QuoteService = {
     const sortDir: QuoteSortDir = opts.sortDir === 'asc' ? 'asc' : 'desc';
     const ascending = sortDir === 'asc';
 
-    // User-JWT client relies on quotes RLS (admin/sysadmin all; user sees created_by, assigned_to, and quote_participants)
+    // Resolve active chat read-shares for the caller when filtering by "Shared with me"
+    let sharedOnlyIds: string[] | null = null;
+    if (opts.sharedWithMe) {
+      const adminDb = createAdminSupabase(env);
+      const [userSharesRes, memberRoomsRes] = await Promise.all([
+        adminDb
+          .from('quote_read_shares')
+          .select('quote_id')
+          .eq('scope_type', 'user')
+          .eq('grantee_user_id', actor.userId)
+          .is('revoked_at', null),
+        adminDb
+          .from('chat_room_members')
+          .select('room_id')
+          .eq('user_id', actor.userId)
+          .is('left_at', null),
+      ]);
+      const roomIds = ((memberRoomsRes.data || []) as Array<{ room_id: string }>).map((r) => r.room_id);
+      const roomSharesRes =
+        roomIds.length > 0
+          ? await adminDb
+              .from('quote_read_shares')
+              .select('quote_id')
+              .eq('scope_type', 'room')
+              .in('room_id', roomIds)
+              .is('revoked_at', null)
+          : { data: [] as Array<{ quote_id: string }> };
+
+      sharedOnlyIds = Array.from(
+        new Set([
+          ...((userSharesRes.data || []) as Array<{ quote_id: string }>).map((r) => r.quote_id),
+          ...((roomSharesRes.data || []) as Array<{ quote_id: string }>).map((r) => r.quote_id),
+        ])
+      );
+      if (sharedOnlyIds.length === 0) {
+        const activeCatalog = await getActiveCatalog(env);
+        return {
+          quotes: [],
+          total: 0,
+          page,
+          limit,
+          catalogVersion: activeCatalog.version,
+        };
+      }
+    }
+
+    // User-JWT client relies on quotes RLS (admin/sysadmin all; user sees created_by, assigned_to, quote_participants, and active chat read-shares)
     const db = createUserSupabase(env, actor.accessToken);
     let query = db
       .from('quotes')
@@ -236,6 +285,13 @@ export const QuoteService = {
       .order(sortBy, { ascending, nullsFirst: false })
       .order('id', { ascending: false })
       .range(from, to);
+
+    if (sharedOnlyIds) {
+      query = query.in('id', sharedOnlyIds);
+    } else if (!hasRoleAtLeast(actor.role, 'admin')) {
+      // Keep default Dashboard focused on owned/assigned quotes unless "Shared with me" is explicitly toggled
+      query = query.or(`created_by.eq.${actor.userId},assigned_to.eq.${actor.userId}`);
+    }
 
     if (opts.status === 'draft' || opts.status === 'saved') {
       query = query.eq('status', opts.status);
@@ -348,8 +404,42 @@ export const QuoteService = {
 
     const nameMap = await fetchProfileDisplayNames(env, [normalized.createdBy, normalized.assignedTo]);
     const isAdmin = hasRoleAtLeast(actor.role, 'admin');
-    const canEdit = isAdmin || normalized.createdBy === actor.userId || normalized.assignedTo === actor.userId;
-    const canDelete = isAdmin || normalized.createdBy === actor.userId;
+    const isOwner = normalized.createdBy === actor.userId;
+    const isAssigned = normalized.assignedTo === actor.userId;
+    const canEdit = isAdmin || isOwner || isAssigned;
+    const canDelete = isAdmin || isOwner;
+
+    let accessMode: HydratedQuoteResponse['accessMode'] = isAdmin
+      ? 'admin'
+      : isOwner
+        ? 'owner'
+        : isAssigned
+          ? 'assigned'
+          : 'participant';
+    let sharedByName: string | null = null;
+
+    if (!canEdit) {
+      const adminDb = createAdminSupabase(env);
+      const { data: partRow } = await adminDb
+        .from('quote_participants')
+        .select('quote_id')
+        .eq('quote_id', quoteId)
+        .eq('user_id', actor.userId)
+        .maybeSingle();
+
+      if (!partRow) {
+        accessMode = 'chat_readonly';
+        const { data: shareRows } = await adminDb
+          .from('quote_read_shares')
+          .select('granted_by_name_snapshot')
+          .eq('quote_id', quoteId)
+          .is('revoked_at', null)
+          .order('created_at', { ascending: false })
+          .limit(1);
+        const firstShare = (shareRows || [])[0] as { granted_by_name_snapshot?: string } | undefined;
+        sharedByName = firstShare?.granted_by_name_snapshot ?? null;
+      }
+    }
 
     return {
       quote: normalized,
@@ -363,6 +453,8 @@ export const QuoteService = {
       assignedToName: nameMap.get(normalized.assignedTo) ?? null,
       canEdit,
       canDelete,
+      accessMode,
+      sharedByName,
       ...(companyCost ? { companyCost } : {}),
     };
   },
@@ -572,6 +664,13 @@ export const QuoteService = {
   async duplicateQuote(env: Env, actor: ActorContext, quoteId: string) {
     const hydrated = await this.getQuoteHydrated(env, actor, quoteId);
     if (!hydrated) return null;
+
+    if (!hydrated.canEdit) {
+      throw new AccessForbiddenError(
+        'You have read-only access to this quote and cannot duplicate it.',
+        'READ_ONLY_GRANT'
+      );
+    }
 
     assertAllowedSeries(actor, hydrated.options);
 

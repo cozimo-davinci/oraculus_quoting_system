@@ -322,16 +322,16 @@ export async function fetchUserProfile(
   const adminClient = createAdminSupabase(env);
   const { data, error } = await adminClient
     .from('profiles')
-    .select('role, allowed_series, full_name, preferred_language')
+    .select('role, allowed_series, full_name, preferred_language, disabled_at')
     .eq('id', userId)
     .maybeSingle();
 
   if (error) {
     throw new ProfileLookupError(`Profile lookup failed: ${error.message}`);
   }
-  if (!data) {
+  if (!data || data.disabled_at) {
     profileCache.delete(userId);
-    throw new ProfileNotFoundError();
+    throw new ProfileNotFoundError(data?.disabled_at ? 'Account has been deactivated.' : 'Account no longer exists.');
   }
 
   const role = normalizeUserRole(data.role);

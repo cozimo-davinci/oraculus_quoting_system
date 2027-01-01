@@ -33,6 +33,8 @@ import QuoteGeneratorSheet from '@/components/calculator/QuoteGeneratorSheet';
 import { EmbeddedAiDrawer } from '@/components/calculator/EmbeddedAiDrawer';
 import { NewQuoteScreen } from '@/components/calculator/NewQuoteScreen';
 import { ReassignQuoteModal } from '@/components/calculator/ReassignQuoteModal';
+import { ManageQuoteSharesDialog } from '@/components/messaging/ManageQuoteSharesDialog';
+import { QUOTE_REVOKED_EVENT } from '@/hooks/useRealtimeHub';
 import {
     DisplacedEditorDialog,
     PresenceHeaderBadge,
@@ -88,13 +90,24 @@ export default function Calculator() {
     } | null>(null);
     const [isRecoveryBusy, setIsRecoveryBusy] = useState(false);
     const [ownershipLoaded, setOwnershipLoaded] = useState(false);
+    const [isManageSharesOpen, setIsManageSharesOpen] = useState(false);
     const [ownership, setOwnership] = useState<{
         createdBy: string | null;
         assignedTo: string | null;
         createdByName: string | null;
         assignedToName: string | null;
         canEdit: boolean;
-    }>({ createdBy: null, assignedTo: null, createdByName: null, assignedToName: null, canEdit: false });
+        accessMode: string | null;
+        sharedByName: string | null;
+    }>({
+        createdBy: null,
+        assignedTo: null,
+        createdByName: null,
+        assignedToName: null,
+        canEdit: false,
+        accessMode: null,
+        sharedByName: null,
+    });
     const panelBodyRef = useRef<HTMLDivElement>(null);
 
     const refreshPresenceRef = useRef<() => Promise<unknown>>(async () => null);
@@ -157,6 +170,8 @@ export default function Calculator() {
                     createdByName: typeof data?.createdByName === 'string' ? data.createdByName : null,
                     assignedToName: typeof data?.assignedToName === 'string' ? data.assignedToName : null,
                     canEdit: serverCanEdit,
+                    accessMode: typeof data?.accessMode === 'string' ? data.accessMode : null,
+                    sharedByName: typeof data?.sharedByName === 'string' ? data.sharedByName : null,
                 });
                 setOwnershipLoaded(true);
 
@@ -280,6 +295,18 @@ export default function Calculator() {
             (presence.isLockedByOtherHuman || presence.isLockedByOtherTab || presence.isLockedByAi));
     isEditLockedRef.current = isEditLocked;
     const effectiveCanEdit = ownershipLoaded && ownership.canEdit && !isEditLocked;
+
+    useEffect(() => {
+        const onRevoked = (ev: Event) => {
+            const detail = (ev as CustomEvent<{ quoteId?: string }>).detail;
+            if (detail?.quoteId && detail.quoteId === loadedQuoteId) {
+                toast.error('Your read-only access to this quote was revoked.');
+                navigate('/chat', { replace: true });
+            }
+        };
+        window.addEventListener(QUOTE_REVOKED_EVENT, onRevoked);
+        return () => window.removeEventListener(QUOTE_REVOKED_EVENT, onRevoked);
+    }, [loadedQuoteId, navigate]);
 
     // Enforce native inert attribute on panel body so keyboard focus & shortcuts cannot bypass lock
     useEffect(() => {
@@ -829,6 +856,7 @@ export default function Calculator() {
                 onOpenNewQuote={() => setIsNewQuoteOpen(true)}
                 onDuplicateQuote={() => void handleDuplicateQuote()}
                 onOpenReassign={() => setIsReassignOpen(true)}
+                onOpenManageShares={() => setIsManageSharesOpen(true)}
                 onOpenPreviousQuotes={() => setIsPreviousQuotesOpen(true)}
                 onOpenSeriesModal={() => setIsSeriesModalOpen(true)}
                 onOpenRemovalModal={() => setIsRemovalOpen(true)}
@@ -856,6 +884,37 @@ export default function Calculator() {
                 onDenyTakeover={() => void presence.denyTakeover()}
                 onForceTakeover={() => void presence.forceTakeover()}
             />
+
+            {ownershipLoaded && !ownership.canEdit && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/30 bg-primary/10 px-4 py-2.5 text-sm text-foreground">
+                    <span>
+                        <strong>Read-only view</strong>
+                        {ownership.accessMode === 'chat_readonly'
+                            ? ` — Shared with you${ownership.sharedByName ? ` by ${ownership.sharedByName}` : ''} via Team Chat. Editing, duplicating, and Dalibor are disabled.`
+                            : ' — You have view-only access to this quote.'}
+                    </span>
+                    <div className="flex items-center gap-2">
+                        <Button
+                            size="sm"
+                            variant="outline"
+                            onClick={() => navigate(`/quote/preview/${encodeURIComponent(loadedQuoteId || '')}`)}
+                            className="h-8 text-xs"
+                        >
+                            View PDF
+                        </Button>
+                        {ownership.accessMode === 'chat_readonly' && (
+                            <Button
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => navigate('/chat')}
+                                className="h-8 text-xs"
+                            >
+                                Back to Chat
+                            </Button>
+                        )}
+                    </div>
+                </div>
+            )}
 
             {priceDeltaBanner && (
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 sm:px-4 py-3 text-xs sm:text-sm text-amber-900 dark:text-amber-100">
@@ -1022,6 +1081,13 @@ export default function Calculator() {
                         useQuoteStore.setState({ quoteVersion: res.version, quoteUpdatedAt: res.updatedAt });
                     }
                 }}
+            />
+
+            <ManageQuoteSharesDialog
+                open={isManageSharesOpen}
+                onOpenChange={setIsManageSharesOpen}
+                quoteId={loadedQuoteId}
+                quoteName={config.quoteName}
             />
 
             {/* Unsaved Changes Navigation Guard Dialog */}

@@ -10,6 +10,8 @@ export interface KeepaliveResult {
   voiceOrphansRemoved: number;
   supportOrphansRemoved: number;
   supportOrphanBytesFreed: number;
+  chatR2OrphansRemoved: number;
+  chatR2OrphanBytesFreed: number;
   expiredIdempotencyKeysRemoved: number;
   expiredProposalsRemoved: number;
   zombieConversationsRecovered: number;
@@ -34,6 +36,8 @@ export async function runSupabaseKeepalive(env: Env, cron: string): Promise<Keep
   let voiceOrphansRemoved = 0;
   let supportOrphansRemoved = 0;
   let supportOrphanBytesFreed = 0;
+  let chatR2OrphansRemoved = 0;
+  let chatR2OrphanBytesFreed = 0;
   let expiredIdempotencyKeysRemoved = 0;
   let expiredProposalsRemoved = 0;
   let zombieConversationsRecovered = 0;
@@ -49,6 +53,8 @@ export async function runSupabaseKeepalive(env: Env, cron: string): Promise<Keep
       voiceOrphansRemoved,
       supportOrphansRemoved,
       supportOrphanBytesFreed,
+      chatR2OrphansRemoved,
+      chatR2OrphanBytesFreed,
       expiredIdempotencyKeysRemoved,
       expiredProposalsRemoved,
       zombieConversationsRecovered,
@@ -188,6 +194,50 @@ export async function runSupabaseKeepalive(env: Env, cron: string): Promise<Keep
     errors.push(`support_gc_exception: ${(err as Error).message}`);
   }
 
+  // 4c. Safe R2 orphan garbage collection for Internal Team Chat attachments (pending > 2h or deleted)
+  if (env.CHAT_MEDIA_BUCKET) {
+    try {
+      const pendingCutoff = new Date(Date.now() - 2 * 60 * 60 * 1000).toISOString();
+      for (let batch = 0; batch < 5; batch++) {
+        const { data: r2Rows, error: r2Err } = await adminDb
+          .from('chat_attachments')
+          .select('id, storage_key, size_bytes')
+          .or(`status.eq.deleted,and(status.eq.pending,created_at.lt.${pendingCutoff})`)
+          .limit(100);
+
+        if (r2Err) {
+          errors.push(`chat_r2_gc_query: ${r2Err.message}`);
+          break;
+        }
+        const rows = (r2Rows || []) as Array<{ id: string; storage_key: string; size_bytes: number }>;
+        if (rows.length === 0) break;
+
+        const keys = rows.map((r) => r.storage_key).filter(Boolean);
+        if (keys.length > 0) {
+          await env.CHAT_MEDIA_BUCKET.delete(keys);
+        }
+        const ids = rows.map((r) => r.id);
+        await adminDb.from('chat_attachments').delete().in('id', ids);
+
+        chatR2OrphansRemoved += rows.length;
+        chatR2OrphanBytesFreed += rows.reduce((sum, r) => sum + Number(r.size_bytes || 0), 0);
+        if (rows.length < 100) break;
+      }
+
+      if (chatR2OrphansRemoved > 0) {
+        logJson(chatR2OrphansRemoved >= 500 ? 'warn' : 'info', {
+          requestId,
+          event: 'chat_r2_orphan_swept',
+          count: chatR2OrphansRemoved,
+          bytesFreed: chatR2OrphanBytesFreed,
+          hitBatchCap: chatR2OrphansRemoved >= 500,
+        });
+      }
+    } catch (err) {
+      errors.push(`chat_r2_gc_exception: ${(err as Error).message}`);
+    }
+  }
+
   // 5. Batched SQL cleanup for expired idempotency keys, >7d proposals, expired locks/presence & zombie AI runs
   try {
     const { data: pruned, error: pruneErr } = await adminDb.rpc('prune_stale_runtime_data');
@@ -217,6 +267,8 @@ export async function runSupabaseKeepalive(env: Env, cron: string): Promise<Keep
     voiceOrphansRemoved,
     supportOrphansRemoved,
     supportOrphanBytesFreed,
+    chatR2OrphansRemoved,
+    chatR2OrphanBytesFreed,
     expiredIdempotencyKeysRemoved,
     expiredProposalsRemoved,
     zombieConversationsRecovered,
@@ -232,6 +284,8 @@ export async function runSupabaseKeepalive(env: Env, cron: string): Promise<Keep
     voiceOrphansRemoved,
     supportOrphansRemoved,
     supportOrphanBytesFreed,
+    chatR2OrphansRemoved,
+    chatR2OrphanBytesFreed,
     expiredIdempotencyKeysRemoved,
     expiredProposalsRemoved,
     zombieConversationsRecovered,

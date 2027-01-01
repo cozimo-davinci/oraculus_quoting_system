@@ -31,8 +31,7 @@ inboxRoutes.get('/badges', async (c) => {
         .select('id', { count: 'exact', head: true })
         .eq('recipient_user_id', actor.userId)
         .is('read_at', null)
-        .is('archived_at', null)
-        .eq('counts_toward_badge', true),
+        .is('archived_at', null),
       isSysAdmin
         ? adminDb
             .from('support_messages')

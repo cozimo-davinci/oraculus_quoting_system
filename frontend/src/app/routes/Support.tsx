@@ -398,8 +398,10 @@ export default function Support() {
       await API.post('/support/messages/read', { threadUserId });
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['support', 'unread-count'] });
-      queryClient.invalidateQueries({ queryKey: ['support', 'messages'] });
+      void queryClient.invalidateQueries({ queryKey: ['support', 'unread-count'] });
+      void queryClient.invalidateQueries({ queryKey: ['support', 'messages'] });
+      void queryClient.invalidateQueries({ queryKey: ['nav', 'badges'] });
+      void queryClient.invalidateQueries({ queryKey: ['inbox', 'personal'] });
     },
   });
 

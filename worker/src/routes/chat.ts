@@ -1902,66 +1902,88 @@ chatRoutes.post('/rooms/:roomId/messages', async (c) => {
       .eq('user_id', actor.userId)
       .lt('last_read_seq', Number(insertedMsg.seq || 0));
 
-    // M1: Batched notifications (3 total subrequests regardless of group size)
+    // M1: Batched notifications (respect per-room mute for plain messages; mentions & quote shares always notify)
     const recipients = roomMemberIds.filter((uid) => uid !== actor.userId);
     const mentionedSet = new Set(mentionedUserIds);
+    const mutedRecipientSet = new Set<string>();
+    if (recipients.length > 0) {
+      const { data: muteRows } = await adminDb
+        .from('chat_room_members')
+        .select('user_id, muted_until')
+        .eq('room_id', roomId)
+        .in('user_id', recipients)
+        .is('left_at', null)
+        .not('muted_until', 'is', null);
+      const nowMs = Date.now();
+      for (const r of (muteRows || []) as Array<{ user_id: string; muted_until: string | null }>) {
+        if (r.muted_until && Date.parse(r.muted_until) > nowMs) {
+          mutedRecipientSet.add(String(r.user_id));
+        }
+      }
+    }
+
     const roomTitle =
       access.room.type === 'group' ? String(access.room.name || 'Group Chat') : senderFirstName;
     const snippet =
       parsed.body.trim().slice(0, 140) ||
       (sharedQuoteSummary ? `Shared quote: ${sharedQuoteSummary}` : 'Sent an attachment');
 
-    const notificationBatch: PersonalNotificationInput[] = recipients.map((uid) => {
-      if (mentionedSet.has(uid)) {
+    const notificationBatch: PersonalNotificationInput[] = recipients
+      .map((uid): PersonalNotificationInput | null => {
+        if (mentionedSet.has(uid)) {
+          return {
+            recipientUserId: uid,
+            actorUserId: actor.userId,
+            actorName: senderFirstName,
+            category: 'mention',
+            title: `${senderFirstName} mentioned you in ${roomTitle}`,
+            body: snippet,
+            deepLink: `/chat/${roomId}?msg=${insertedMsg.id}`,
+            entityType: 'chat_message',
+            entityId: String(insertedMsg.id),
+            countsTowardBadge: true,
+          };
+        }
+        if (liveQuoteEntries.length > 0) {
+          const primary = liveQuoteEntries[0];
+          return {
+            recipientUserId: uid,
+            actorUserId: actor.userId,
+            actorName: senderFirstName,
+            category: 'quote_shared',
+            title:
+              liveQuoteEntries.length > 1
+                ? `${senderFirstName} shared ${liveQuoteEntries.length} quotes with you`
+                : `${senderFirstName} shared a quote with you`,
+            body: sharedQuoteSummary || snippet,
+            deepLink: `/chat/${roomId}?msg=${insertedMsg.id}`,
+            entityType: 'quote',
+            entityId: primary.quoteId,
+            countsTowardBadge: true,
+          };
+        }
+        if (mutedRecipientSet.has(uid)) {
+          return null;
+        }
         return {
           recipientUserId: uid,
           actorUserId: actor.userId,
           actorName: senderFirstName,
-          category: 'mention',
-          title: `${senderFirstName} mentioned you in ${roomTitle}`,
+          category: 'dm',
+          title:
+            access.room.type === 'group'
+              ? `${senderFirstName} in ${roomTitle}`
+              : `Message from ${senderFirstName}`,
           body: snippet,
           deepLink: `/chat/${roomId}?msg=${insertedMsg.id}`,
-          entityType: 'chat_message',
-          entityId: String(insertedMsg.id),
+          entityType: 'chat_room',
+          entityId: roomId,
+          coalesceKey: `chat_room:${roomId}`,
           countsTowardBadge: true,
+          coalesceWindowSeconds: 600,
         };
-      }
-      if (liveQuoteEntries.length > 0) {
-        const primary = liveQuoteEntries[0];
-        return {
-          recipientUserId: uid,
-          actorUserId: actor.userId,
-          actorName: senderFirstName,
-          category: 'quote_shared',
-          title:
-            liveQuoteEntries.length > 1
-              ? `${senderFirstName} shared ${liveQuoteEntries.length} quotes with you`
-              : `${senderFirstName} shared a quote with you`,
-          body: sharedQuoteSummary || snippet,
-          deepLink: `/chat/${roomId}?msg=${insertedMsg.id}`,
-          entityType: 'quote',
-          entityId: primary.quoteId,
-          countsTowardBadge: true,
-        };
-      }
-      return {
-        recipientUserId: uid,
-        actorUserId: actor.userId,
-        actorName: senderFirstName,
-        category: 'dm',
-        title:
-          access.room.type === 'group'
-            ? `${senderFirstName} in ${roomTitle}`
-            : `Message from ${senderFirstName}`,
-        body: snippet,
-        deepLink: `/chat/${roomId}?msg=${insertedMsg.id}`,
-        entityType: 'chat_room',
-        entityId: roomId,
-        coalesceKey: `chat_room:${roomId}`,
-        countsTowardBadge: false,
-        coalesceWindowSeconds: 600,
-      };
-    });
+      })
+      .filter((item): item is PersonalNotificationInput => item !== null);
 
     const asyncWork = (async () => {
       await Promise.all([

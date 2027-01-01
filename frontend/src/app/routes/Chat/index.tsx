@@ -429,6 +429,7 @@ export default function TeamChatPage() {
       .then(() => {
         void queryClient.invalidateQueries({ queryKey: ['chat', 'rooms'] });
         void queryClient.invalidateQueries({ queryKey: ['nav', 'badges'] });
+        void queryClient.invalidateQueries({ queryKey: ['inbox', 'personal'] });
       })
       .catch(() => {
         if (lastMarkedSeqRef.current === key) {

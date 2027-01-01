@@ -948,7 +948,7 @@ supportRoutes.post('/messages', async (c) => {
             entityType: 'support',
             entityId: threadUserId,
             coalesceKey: `support:${threadUserId}`,
-            countsTowardBadge: false,
+            countsTowardBadge: true,
             coalesceWindowSeconds: 600,
           }),
         ]);
@@ -976,7 +976,7 @@ supportRoutes.post('/messages', async (c) => {
               entityType: 'support',
               entityId: threadUserId,
               coalesceKey: `support:${threadUserId}`,
-              countsTowardBadge: false,
+              countsTowardBadge: true,
               coalesceWindowSeconds: 600,
             }))
           );

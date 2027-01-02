@@ -16,6 +16,7 @@ import {
   calculateNewConstructionInstallPayout,
   computeRso,
   formatArchitecturalInches,
+  getGlazingCost,
   getRetractableScreenDimensions,
   getSideliteCost,
   getSideliteWidthBounds,
@@ -23,6 +24,10 @@ import {
   promoteLegacySideliteSqftToInches,
   resolveSideliteDimensions,
 } from '../catalog/helpers';
+import {
+  GLAZING_VARIANT_GROUPS,
+  resolveBaseGlazingOptionName,
+} from '../catalog/glazingVariants';
 import { buildEffectiveCatalog } from '../catalog/effectiveCatalog';
 import { getColorHex } from '../catalog/standardLookup';
 import { renderQuoteHtml } from '../pdf-templates/index';
@@ -685,5 +690,96 @@ describe('Phase A Pricing Engine Upgrades', () => {
       80
     );
     expect(clampedLow.widthInches).toBe(clampedLow.bounds.minW);
+  });
+
+  it('Glazing Variants: exact price parity with base tiers on Capri & Amalfi, clean labels, and ES stripping', () => {
+    // 1. Every concrete variant prices identically to its legacy base option on both Capri and Amalfi
+    for (const group of GLAZING_VARIANT_GROUPS) {
+      for (const series of ['Capri', 'Amalfi'] as const) {
+        const basePrice = getGlazingCost(series, group.baseName, '2', 71.5, 79.25);
+        expect(basePrice).toBeGreaterThan(0);
+        for (const variant of group.variants) {
+          expect(resolveBaseGlazingOptionName(variant.value)).toBe(group.baseName);
+          expect(getGlazingCost(series, variant.value, '2', 71.5, 79.25)).toBe(basePrice);
+        }
+      }
+    }
+
+    // 2. Exact display labels for all requested glazing combinations
+    expect(parseGlazingSpec('Triple Glazed 180/Clear/180')).toEqual({
+      glazingPackage: 'Triple Glazed',
+      glazingLowE: '180/Clear/180',
+      glassStrength: 'Tempered',
+    });
+    expect(parseGlazingSpec('Triple Glazed 366/Clear/366')).toEqual({
+      glazingPackage: 'Triple Glazed',
+      glazingLowE: '366/Clear/366',
+      glassStrength: 'Tempered',
+    });
+    expect(parseGlazingSpec('Triple Glazed Clear/Clear/180')).toEqual({
+      glazingPackage: 'Triple Glazed',
+      glazingLowE: 'Clear/Clear/180',
+      glassStrength: 'Tempered',
+    });
+    expect(parseGlazingSpec('Triple Glazed Clear/Clear/366')).toEqual({
+      glazingPackage: 'Triple Glazed',
+      glazingLowE: 'Clear/Clear/366',
+      glassStrength: 'Tempered',
+    });
+    expect(parseGlazingSpec('180/i89')).toEqual({
+      glazingPackage: 'Double Glazed',
+      glazingLowE: '180/i89',
+      glassStrength: 'Tempered',
+    });
+    expect(parseGlazingSpec('272/i89')).toEqual({
+      glazingPackage: 'Double Glazed',
+      glazingLowE: '272/i89',
+      glassStrength: 'Tempered',
+    });
+    expect(parseGlazingSpec('366/i89')).toEqual({
+      glazingPackage: 'Double Glazed',
+      glazingLowE: '366/i89',
+      glassStrength: 'Tempered',
+    });
+    expect(parseGlazingSpec('Clear on Double i89 (ES)')).toEqual({
+      glazingPackage: 'Double Glazed',
+      glazingLowE: 'Clear/i89',
+      glassStrength: 'Tempered',
+    });
+    expect(parseGlazingSpec('Clear/i89')).toEqual({
+      glazingPackage: 'Double Glazed',
+      glazingLowE: 'Clear/i89',
+      glassStrength: 'Tempered',
+    });
+    expect(getGlazingCost('Capri', 'Clear/i89', '2', 71.5, 79.25)).toBe(
+      getGlazingCost('Capri', 'Clear on Double i89 (ES)', '2', 71.5, 79.25)
+    );
+
+    for (const glass of ['Bronze', 'Grey', 'Obscure']) {
+      for (const lowE of ['180', '272', '366']) {
+        const val = `${glass}/${lowE}`;
+        expect(parseGlazingSpec(val)).toEqual({
+          glazingPackage: 'Double Glazed',
+          glazingLowE: val,
+          glassStrength: 'Tempered',
+        });
+      }
+    }
+
+    for (const lowE of ['180', '272', '366']) {
+      const val = `6mm Lami Clear/6mm Lami ${lowE}`;
+      expect(parseGlazingSpec(val)).toEqual({
+        glazingPackage: 'Double Glazed',
+        glazingLowE: val,
+        glassStrength: 'Laminated',
+      });
+    }
+
+    // 3. (ES) stripped from other variants as well
+    expect(parseGlazingSpec('Triple Glazed Low e 180/180/i89 (ES)')).toEqual({
+      glazingPackage: 'Triple Glazed',
+      glazingLowE: '180/180/i89',
+      glassStrength: 'Tempered',
+    });
   });
 });

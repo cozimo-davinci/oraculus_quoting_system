@@ -25,6 +25,11 @@ import type { TransomPricing, BrickmoldPrices } from './types';
 import type { DoorSeries } from '../pricing/types';
 import type { EffectiveCatalog, EffectiveCatalogRates } from './effectiveCatalog';
 import amalfiPrices from './amalfi/amalfiPriceList';
+import {
+    getGlazingVariantMatch,
+    resolveBaseGlazingOptionName,
+    stripEsTag,
+} from './glazingVariants';
 
 // Helper to check if a shape is a radius shape vs straight shape
 const isRadiusShape = (shape: string) => {
@@ -217,14 +222,16 @@ export function getBrickmoldCost(
  * Returns 0 if option not found or price is 0 in matrix
  */
 export function getGlazingCost(series: DoorSeries, optionName: string, panels: PanelsCount, w: number, h: number): number {
+    const resolvedName = resolveBaseGlazingOptionName(optionName);
+
     // Amalfi "Preserve" is priced per sq ft ($2.50/sq ft per Amalfi 2024 price list)
-    if (series === 'Amalfi' && optionName === 'Preserve') {
+    if (series === 'Amalfi' && resolvedName === 'Preserve') {
         const doorSqft = (w * h) / 144;
         return Math.round(doorSqft * 2.5 * 100) / 100;
     }
 
     const optionsToUse = series === 'Amalfi' ? amalfiPrices.amalfiGlazingOptions : glazingOptions;
-    const option = optionsToUse.find(o => o.name === optionName);
+    const option = optionsToUse.find(o => o.name === resolvedName);
     if (!option) return 0;
 
     const panelData = option.prices[panels];
@@ -716,16 +723,26 @@ export function parseGlazingSpec(selectedGlazing: string | null | undefined): Pa
         };
     }
 
+    // Exact match for concrete disambiguated glazing variants
+    const variantMatch = getGlazingVariantMatch(raw);
+    if (variantMatch) {
+        return {
+            glazingPackage: variantMatch.group.glazingPackage,
+            glazingLowE: variantMatch.variant.label,
+            glassStrength: variantMatch.group.glassStrength,
+        };
+    }
+
     const lower = raw.toLowerCase();
     const glassStrength: 'Tempered' | 'Laminated' = lower.includes('lami') ? 'Laminated' : 'Tempered';
 
     if (lower.includes('triple glazed')) {
-        const stripped = raw
-            .replace(/triple glazed/i, '')
-            .replace(/low\s*e/i, '')
-            .replace(/i89/gi, 'i89')
-            .replace(/\s+/g, ' ')
-            .trim();
+        const stripped = stripEsTag(
+            raw
+                .replace(/triple glazed/i, '')
+                .replace(/low\s+e/i, '')
+                .replace(/i89/gi, 'i89')
+        );
         return {
             glazingPackage: 'Triple Glazed',
             glazingLowE: stripped || 'Triple Low-E',
@@ -735,8 +752,12 @@ export function parseGlazingSpec(selectedGlazing: string | null | undefined): Pa
 
     if (lower === 'low e 180') return { glazingPackage: 'Double Glazed', glazingLowE: 'Clear / 180', glassStrength };
     if (lower === 'low e 366') return { glazingPackage: 'Double Glazed', glazingLowE: 'Clear / 366', glassStrength };
-    if (lower.includes('double i89')) return { glazingPackage: 'Double Glazed', glazingLowE: 'Clear / Double i89 (ES)', glassStrength };
-    if (lower.includes('/i89')) return { glazingPackage: 'Double Glazed', glazingLowE: raw.replace(/i89/gi, 'i89'), glassStrength };
+    if (lower.includes('double i89') || lower === 'clear/i89') {
+        return { glazingPackage: 'Double Glazed', glazingLowE: 'Clear/i89', glassStrength };
+    }
+    if (lower.includes('/i89')) {
+        return { glazingPackage: 'Double Glazed', glazingLowE: stripEsTag(raw.replace(/i89/gi, 'i89')), glassStrength };
+    }
     if (lower.includes('pattern 62') || lower.includes('bronze')) {
         return { glazingPackage: 'Double Glazed', glazingLowE: 'Bronze / Grey / Obscure (Pattern 62) on Low-E', glassStrength };
     }
@@ -749,7 +770,7 @@ export function parseGlazingSpec(selectedGlazing: string | null | undefined): Pa
 
     return {
         glazingPackage: 'Double Glazed',
-        glazingLowE: raw,
+        glazingLowE: stripEsTag(raw),
         glassStrength,
     };
 }

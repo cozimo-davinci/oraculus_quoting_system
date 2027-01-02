@@ -7,7 +7,7 @@ import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
 import { ResponsiveSelect } from '@/components/ui/responsive-select';
 import { Sliders, CheckCircle2, AlertTriangle } from 'lucide-react';
-import { capriColors, capriGlazingOptions, amalfiGlazingOptions } from '@sliding-doors/shared';
+import { capriColors, getExpandedGlazingChoices } from '@sliding-doors/shared';
 import { useQuoteStore, type GlobalOptionsPatch, type GlobalOptionsResult } from '@/app/store/quoteStore';
 import { toast } from 'sonner';
 
@@ -16,9 +16,7 @@ interface GlobalOptionsModalProps {
   onOpenChange: (open: boolean) => void;
 }
 
-const ALL_GLAZING_NAMES = Array.from(
-  new Set([...capriGlazingOptions.map((g) => g.name), ...amalfiGlazingOptions.map((g) => g.name)])
-);
+const ALL_GLAZING_CHOICES = getExpandedGlazingChoices();
 
 export function GlobalOptionsModal({ open, onOpenChange }: GlobalOptionsModalProps) {
   const { optionTabs, applyGlobalOptions } = useQuoteStore();
@@ -254,7 +252,7 @@ export function GlobalOptionsModal({ open, onOpenChange }: GlobalOptionsModalPro
                   triggerClassName="w-full text-sm"
                   options={[
                     { value: '', label: 'Standard Double Glazed (Clear / 272)' },
-                    ...ALL_GLAZING_NAMES.map((name) => ({ value: name, label: name })),
+                    ...ALL_GLAZING_CHOICES.map((choice) => ({ value: choice.value, label: choice.label })),
                   ]}
                 />
               )}

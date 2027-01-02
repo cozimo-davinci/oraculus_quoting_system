@@ -276,4 +276,37 @@ describe('Phase A PDF Templates — Spec Cleanup, Notes Placement, Bi-Part, RSO,
     // Performance budget: pricing + chunk HTML renders well under 2 seconds even in CI/dev
     expect(elapsedMs).toBeLessThan(2000);
   });
+
+  it('renders disambiguated glazing variant labels without (ES) in both Pricing and No-Price PDFs', () => {
+    const cases: Array<{ selectedGlazing: string; expectedPkg: string; expectedLowE: string; expectedStrength: string }> = [
+      { selectedGlazing: 'Triple Glazed 180/Clear/180', expectedPkg: 'Triple Glazed', expectedLowE: '180/Clear/180', expectedStrength: 'Tempered' },
+      { selectedGlazing: 'Triple Glazed 366/Clear/366', expectedPkg: 'Triple Glazed', expectedLowE: '366/Clear/366', expectedStrength: 'Tempered' },
+      { selectedGlazing: 'Triple Glazed Clear/Clear/180', expectedPkg: 'Triple Glazed', expectedLowE: 'Clear/Clear/180', expectedStrength: 'Tempered' },
+      { selectedGlazing: '272/i89', expectedPkg: 'Double Glazed', expectedLowE: '272/i89', expectedStrength: 'Tempered' },
+      { selectedGlazing: 'Clear on Double i89 (ES)', expectedPkg: 'Double Glazed', expectedLowE: 'Clear/i89', expectedStrength: 'Tempered' },
+      { selectedGlazing: 'Obscure/366', expectedPkg: 'Double Glazed', expectedLowE: 'Obscure/366', expectedStrength: 'Tempered' },
+      { selectedGlazing: '6mm Lami Clear/6mm Lami 272', expectedPkg: 'Double Glazed', expectedLowE: '6mm Lami Clear/6mm Lami 272', expectedStrength: 'Laminated' },
+      { selectedGlazing: 'Triple Glazed Low e 180/180/i89 (ES)', expectedPkg: 'Triple Glazed', expectedLowE: '180/180/i89', expectedStrength: 'Tempered' },
+    ];
+
+    for (const includePricing of [true, false]) {
+      for (const tc of cases) {
+        const cfg = createDefaultQuoteConfig('Capri');
+        cfg.selectedGlazing = tc.selectedGlazing;
+        const priced = priceQuoteOptions([{ tabId: 'g1', tabName: 'Patio', config: cfg }]);
+        const html = renderQuoteHtml({
+          quoteId: '99999999-9999-9999-9999-999999999999',
+          quoteName: 'Glazing Variant PDF Test',
+          catalogVersion: priced.catalogVersion,
+          options: priced.options,
+          grandTotal: priced.grandTotal,
+          includePricing,
+        });
+        expect(html).toContain(`<div class="spec-val">${tc.expectedPkg}</div>`);
+        expect(html).toContain(`<div class="spec-val">${tc.expectedLowE}</div>`);
+        expect(html).toContain(`<div class="spec-val">${tc.expectedStrength}</div>`);
+        expect(html).not.toContain('(ES)');
+      }
+    }
+  });
 });

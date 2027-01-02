@@ -10,6 +10,7 @@ import {
     amalfiStandardSizes7_875,
     capriGlazingOptions,
     amalfiGlazingOptions,
+    resolveBaseGlazingOptionName,
     capriLocksets,
     capriBrickmoldPrices,
     amalfiBrickmoldPrices,
@@ -266,8 +267,9 @@ function clampSideliteWidthForChange(
 
 function isGlazingCompatible(series: DoorSeries, glazing: string | null): boolean {
     if (glazing === null || glazing === '') return true;
+    const baseName = resolveBaseGlazingOptionName(glazing);
     const list = series === 'Amalfi' ? amalfiGlazingOptions : capriGlazingOptions;
-    return list.some((opt) => opt.name === glazing);
+    return list.some((opt) => opt.name === baseName);
 }
 
 function isLockCompatible(series: DoorSeries, lock: string | null): boolean {

@@ -3,8 +3,17 @@ import { Dialog, DialogContent, DialogTitle, DialogDescription } from '@/compone
 import { Button } from '@/components/ui/button';
 import { Check } from 'lucide-react';
 import { WindowCloseButton } from '@/components/ui/window-action-button';
-import { capriGlazingOptions, amalfiGlazingOptions, getGlazingCost } from '@sliding-doors/shared';
+import {
+    capriGlazingOptions,
+    amalfiGlazingOptions,
+    getGlazingCost,
+    getGlazingDisplayTitle,
+    getGlazingVariantGroup,
+    isGlazingOptionSelected,
+} from '@sliding-doors/shared';
 import { useQuoteStore } from '../../app/store/quoteStore';
+import { useActiveCatalog } from '@/app/hooks/useActiveCatalog';
+import { GlazingVariantPills } from './GlazingVariantPills';
 
 interface GlazingModalProps {
     isOpen: boolean;
@@ -16,6 +25,7 @@ const ITEMS_PER_PAGE = 5;
 
 export function GlazingModal({ isOpen, onClose, category }: GlazingModalProps) {
     const config = useQuoteStore();
+    const { catalog } = useActiveCatalog();
     const [page, setPage] = useState(1);
 
     const seriesGlazing = config.activeSeries === 'Amalfi' ? amalfiGlazingOptions : capriGlazingOptions;
@@ -31,11 +41,23 @@ export function GlazingModal({ isOpen, onClose, category }: GlazingModalProps) {
 
     const activeW = config.isCustom ? config.customW : config.standardW;
     const activeH = config.isCustom ? config.customH : config.standardH;
-    const isRenovation = config.projectType === 'renovation';
+    const priceScale = config.projectType === 'renovation' ? catalog.rates.renovationMarkup : 1;
 
-    const handleSelect = (name: string) => {
-        if (config.selectedGlazing === name) config.setSelectedGlazing(null);
-        else config.setSelectedGlazing(name);
+    const handleOptionClick = (baseName: string) => {
+        const isSelected = isGlazingOptionSelected(config.selectedGlazing, baseName);
+        const variantGroup = getGlazingVariantGroup(baseName);
+
+        if (variantGroup) {
+            if (isSelected) {
+                config.setSelectedGlazing(null);
+            } else {
+                config.setSelectedGlazing(variantGroup.variants[0].value);
+            }
+            return;
+        }
+
+        if (isSelected) config.setSelectedGlazing(null);
+        else config.setSelectedGlazing(baseName);
         onClose();
     };
 
@@ -60,49 +82,71 @@ export function GlazingModal({ isOpen, onClose, category }: GlazingModalProps) {
                 <div className="p-4 min-h-0 overflow-y-auto overscroll-contain touch-pan-y flex-1 bg-background space-y-2.5 custom-scrollbar">
                     {currentOptions.map((opt, idx) => {
                         const rawPrice = getGlazingCost(config.activeSeries, opt.name, config.panels, activeW, activeH);
-                        const displayPrice = isRenovation ? rawPrice * 2.2 : rawPrice;
+                        const displayPrice = rawPrice * priceScale;
                         const isDisabled = rawPrice === 0;
-                        const isSelected = config.selectedGlazing === opt.name;
+                        const isSelected = isGlazingOptionSelected(config.selectedGlazing, opt.name);
+                        const variantGroup = getGlazingVariantGroup(opt.name);
+                        const displayTitle = getGlazingDisplayTitle(opt.name);
 
                         return (
-                            <button
-                                type="button"
+                            <div
                                 key={`${opt.name}-${idx}`}
-                                disabled={isDisabled}
-                                onClick={() => !isDisabled && handleSelect(opt.name)}
-                                className={`w-full p-4 rounded-xl flex justify-between items-center text-left border transition-all ${
+                                className={`w-full rounded-xl border transition-all ${
                                     isDisabled
-                                        ? 'opacity-45 cursor-not-allowed bg-muted/40 border-border'
+                                        ? 'opacity-45 bg-muted/40 border-border'
                                         : isSelected
-                                            ? 'cursor-pointer bg-primary/10 dark:bg-primary/15 border-primary shadow-xs'
-                                            : 'cursor-pointer bg-card border-border hover:bg-accent/50 hover:border-primary/50'
+                                            ? 'bg-primary/10 dark:bg-primary/15 border-primary shadow-xs'
+                                            : 'bg-card border-border hover:bg-accent/50 hover:border-primary/50'
                                 }`}
                             >
-                                <span className="block text-sm sm:text-base font-bold text-foreground pr-3">{opt.name}</span>
-                                <div className="text-right flex flex-col items-end shrink-0">
-                                    <span className="block font-bold font-mono text-sm sm:text-base text-primary">
-                                        {isDisabled ? 'N/A' : `+$${displayPrice.toFixed(2)}`}
-                                    </span>
-                                    {isSelected && (
-                                        <div className="flex items-center text-xs font-bold mt-0.5 text-primary">
-                                            <Check className="h-3.5 w-3.5 mr-1" /> Selected
-                                        </div>
-                                    )}
-                                </div>
-                            </button>
+                                <button
+                                    type="button"
+                                    disabled={isDisabled}
+                                    onClick={() => !isDisabled && handleOptionClick(opt.name)}
+                                    className={`w-full p-4 flex justify-between items-center text-left ${
+                                        isDisabled ? 'cursor-not-allowed' : 'cursor-pointer'
+                                    }`}
+                                >
+                                    <span className="block text-sm sm:text-base font-bold text-foreground pr-3">{displayTitle}</span>
+                                    <div className="text-right flex flex-col items-end shrink-0">
+                                        <span className="block font-bold font-mono text-sm sm:text-base text-primary">
+                                            {isDisabled ? 'N/A' : `+$${displayPrice.toFixed(2)}`}
+                                        </span>
+                                        {isSelected && (
+                                            <div className="flex items-center text-xs font-bold mt-0.5 text-primary">
+                                                <Check className="h-3.5 w-3.5 mr-1" /> Selected
+                                            </div>
+                                        )}
+                                    </div>
+                                </button>
+                                {isSelected && variantGroup && !isDisabled && (
+                                    <div className="px-4 pb-4 -mt-1.5">
+                                        <GlazingVariantPills
+                                            group={variantGroup}
+                                            selectedValue={config.selectedGlazing}
+                                            onSelect={(val) => config.setSelectedGlazing(val)}
+                                        />
+                                    </div>
+                                )}
+                            </div>
                         );
                     })}
                 </div>
 
-                <div className="p-3.5 sm:p-4 border-t border-border bg-muted/40 flex justify-between items-center shrink-0">
-                    <Button variant="outline" size="sm" onClick={() => page > 1 && setPage(p => p - 1)} disabled={page === 1}>
-                        Previous
-                    </Button>
+                <div className="p-3.5 sm:p-4 border-t border-border bg-muted/40 flex justify-between items-center gap-2 shrink-0">
+                    <div className="flex items-center gap-2">
+                        <Button variant="outline" size="sm" onClick={() => page > 1 && setPage(p => p - 1)} disabled={page === 1}>
+                            Previous
+                        </Button>
+                        <Button variant="outline" size="sm" onClick={() => page < totalPages && setPage(p => p + 1)} disabled={page === totalPages || totalPages === 0}>
+                            Next
+                        </Button>
+                    </div>
                     <span className="text-xs sm:text-sm text-muted-foreground font-medium">
                         Page {page} of {Math.max(1, totalPages)}
                     </span>
-                    <Button variant="outline" size="sm" onClick={() => page < totalPages && setPage(p => p + 1)} disabled={page === totalPages || totalPages === 0}>
-                        Next
+                    <Button size="sm" onClick={onClose}>
+                        Done
                     </Button>
                 </div>
             </DialogContent>

@@ -3,6 +3,7 @@ import {
   SaveQuotePayloadSchema,
   AI_DOOR_OPTION_JSON_SCHEMA,
   createDefaultQuoteConfig,
+  getExpandedGlazingChoices,
   hasRoleAtLeast,
   normalizeStoredQuote,
   priceQuoteOptions,
@@ -474,6 +475,7 @@ export async function executeAgentTurn(
                 ? activeCatalog.amalfiStandardSizes5_875
                 : activeCatalog.capriStandardSizes5_875,
             frameDepths: [5.875, 7.875],
+            glazingOptions: getExpandedGlazingChoices(series).map((c) => c.value),
             projectTypes: ['renovation', 'new'],
             installationTypes: ['retrofit', 'brick', 'stud'],
           };

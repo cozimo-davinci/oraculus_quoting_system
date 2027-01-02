@@ -22,9 +22,13 @@ import {
     promoteLegacySideliteSqftToInches,
     formatArchitecturalInches,
     parseGlazingSpec,
+    getGlazingDisplayTitle,
+    getGlazingVariantGroup,
+    isGlazingOptionSelected,
     type PanelsCount,
 } from '@sliding-doors/shared';
 import { GlazingModal } from './GlazingModal';
+import { GlazingVariantPills } from './GlazingVariantPills';
 import { useActiveCatalog } from '@/app/hooks/useActiveCatalog';
 
 const { standardSizes, capriShapedTransoms } = capriCatalog;
@@ -763,6 +767,11 @@ export default function FramePanel({ isReadOnly = false }: { isReadOnly?: boolea
                 const col1 = config.activeSeries === 'Amalfi' ? currentGlazingOptions.slice(0, 5) : currentGlazingOptions.slice(0, 3);
                 const col2 = config.activeSeries === 'Amalfi' ? currentGlazingOptions.slice(5, 9) : currentGlazingOptions.slice(9, 12);
                 const parsedGlazing = parseGlazingSpec(config.selectedGlazing);
+                const activeVariantGroup = getGlazingVariantGroup(config.selectedGlazing);
+                const visibleBaseNames = new Set([...col1, ...col2].map((o) => o.name));
+                const showSummaryVariantPicker = Boolean(
+                    activeVariantGroup && !visibleBaseNames.has(activeVariantGroup.baseName)
+                );
                 const priceScale = config.projectType === 'renovation' ? catalog.rates.renovationMarkup : 1;
 
                 const activeSizes =
@@ -784,33 +793,57 @@ export default function FramePanel({ isReadOnly = false }: { isReadOnly?: boolea
                                 const rawPrice = getGlazingCost(config.activeSeries, opt.name, config.panels, activeW, activeH);
                                 const displayPrice = rawPrice * priceScale;
                                 const isDisabled = rawPrice === 0;
-                                const isSelected = config.selectedGlazing === opt.name;
+                                const isSelected = isGlazingOptionSelected(config.selectedGlazing, opt.name);
+                                const variantGroup = getGlazingVariantGroup(opt.name);
+                                const displayTitle = getGlazingDisplayTitle(opt.name);
 
                                 return (
-                                    <button
-                                        type="button"
+                                    <div
                                         key={opt.name}
-                                        disabled={isDisabled}
-                                        onClick={() =>
-                                            !isDisabled &&
-                                            config.setSelectedGlazing(config.selectedGlazing === opt.name ? null : opt.name)
-                                        }
-                                        className={`w-full p-3 rounded-xl flex justify-between items-center text-left border transition-all ${
+                                        className={`w-full rounded-xl border transition-all ${
                                             isDisabled
-                                                ? 'opacity-45 cursor-not-allowed bg-muted/40 border-border'
+                                                ? 'opacity-45 bg-muted/40 border-border'
                                                 : isSelected
-                                                    ? `cursor-pointer ${TILE_SELECTED}`
-                                                    : `cursor-pointer ${TILE_IDLE}`
+                                                    ? TILE_SELECTED
+                                                    : TILE_IDLE
                                         }`}
                                     >
-                                        <span className="text-sm font-semibold flex-1 text-foreground pr-2">{opt.name}</span>
-                                        <div className="flex items-center gap-2 shrink-0">
-                                            <span className="text-xs font-bold font-mono whitespace-nowrap text-primary">
-                                                {isDisabled ? 'N/A' : `+$${displayPrice.toFixed(0)}`}
-                                            </span>
-                                            {isSelected && <Check className="h-4 w-4 text-primary" />}
-                                        </div>
-                                    </button>
+                                        <button
+                                            type="button"
+                                            disabled={isDisabled}
+                                            onClick={() => {
+                                                if (isDisabled) return;
+                                                if (isSelected) {
+                                                    config.setSelectedGlazing(null);
+                                                } else if (variantGroup) {
+                                                    config.setSelectedGlazing(variantGroup.variants[0].value);
+                                                } else {
+                                                    config.setSelectedGlazing(opt.name);
+                                                }
+                                            }}
+                                            className={`w-full p-3 flex justify-between items-center text-left ${
+                                                isDisabled ? 'cursor-not-allowed' : 'cursor-pointer'
+                                            }`}
+                                        >
+                                            <span className="text-sm font-semibold flex-1 text-foreground pr-2">{displayTitle}</span>
+                                            <div className="flex items-center gap-2 shrink-0">
+                                                <span className="text-xs font-bold font-mono whitespace-nowrap text-primary">
+                                                    {isDisabled ? 'N/A' : `+$${displayPrice.toFixed(0)}`}
+                                                </span>
+                                                {isSelected && <Check className="h-4 w-4 text-primary" />}
+                                            </div>
+                                        </button>
+                                        {isSelected && variantGroup && !isDisabled && (
+                                            <div className="px-3 pb-3 -mt-1">
+                                                <GlazingVariantPills
+                                                    group={variantGroup}
+                                                    selectedValue={config.selectedGlazing}
+                                                    disabled={isReadOnly}
+                                                    onSelect={(val) => config.setSelectedGlazing(val)}
+                                                />
+                                            </div>
+                                        )}
+                                    </div>
                                 );
                             })}
                         </div>
@@ -828,25 +861,35 @@ export default function FramePanel({ isReadOnly = false }: { isReadOnly?: boolea
 
                 return (
                     <div className="space-y-6 animate-in fade-in">
-                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-4 rounded-xl bg-muted/40 border border-border">
-                            <div>
-                                <span className="block text-[10px] uppercase tracking-wider text-muted-foreground font-bold">
-                                    Glazing Package
-                                </span>
-                                <span className="text-sm font-bold text-foreground">{parsedGlazing.glazingPackage}</span>
+                        <div className="p-4 rounded-xl bg-muted/40 border border-border">
+                            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                                <div>
+                                    <span className="block text-[10px] uppercase tracking-wider text-muted-foreground font-bold">
+                                        Glazing Package
+                                    </span>
+                                    <span className="text-sm font-bold text-foreground">{parsedGlazing.glazingPackage}</span>
+                                </div>
+                                <div>
+                                    <span className="block text-[10px] uppercase tracking-wider text-muted-foreground font-bold">
+                                        Low-E Schema
+                                    </span>
+                                    <span className="text-sm font-bold text-primary">{parsedGlazing.glazingLowE}</span>
+                                </div>
+                                <div>
+                                    <span className="block text-[10px] uppercase tracking-wider text-muted-foreground font-bold">
+                                        Glass Strength
+                                    </span>
+                                    <span className="text-sm font-bold text-foreground">{parsedGlazing.glassStrength}</span>
+                                </div>
                             </div>
-                            <div>
-                                <span className="block text-[10px] uppercase tracking-wider text-muted-foreground font-bold">
-                                    Low-E Schema
-                                </span>
-                                <span className="text-sm font-bold text-primary">{parsedGlazing.glazingLowE}</span>
-                            </div>
-                            <div>
-                                <span className="block text-[10px] uppercase tracking-wider text-muted-foreground font-bold">
-                                    Glass Strength
-                                </span>
-                                <span className="text-sm font-bold text-foreground">{parsedGlazing.glassStrength}</span>
-                            </div>
+                            {showSummaryVariantPicker && activeVariantGroup && (
+                                <GlazingVariantPills
+                                    group={activeVariantGroup}
+                                    selectedValue={config.selectedGlazing}
+                                    disabled={isReadOnly}
+                                    onSelect={(val) => config.setSelectedGlazing(val)}
+                                />
+                            )}
                         </div>
 
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-4 sm:gap-6 relative">

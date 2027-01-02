@@ -4,6 +4,7 @@ import {
   calculateAmalfiPrice,
   calculateDoorPrice,
   priceQuoteOptions,
+  summarizeQuoteTotals,
   computeQuoteCompanyCost,
 } from './index';
 import {
@@ -781,5 +782,45 @@ describe('Phase A Pricing Engine Upgrades', () => {
       glazingLowE: '180/180/i89',
       glassStrength: 'Tempered',
     });
+  });
+
+  it('Penny-exact rounding: Subtotal + HST === Option Total on Capri & Amalfi and multi-option rollup', () => {
+    const ncAmalfi = createDefaultQuoteConfig('Amalfi');
+    ncAmalfi.projectType = 'new';
+    ncAmalfi.panels = '4';
+    ncAmalfi.isCustom = true;
+    ncAmalfi.customW = 160;
+    ncAmalfi.customH = 95;
+    ncAmalfi.exteriorColor = 'Black';
+    ncAmalfi.interiorColor = 'Black';
+    ncAmalfi.selectedGlazing = 'Triple Glazed 180/Clear/180';
+    ncAmalfi.hasRetractableScreen = true;
+
+    const pbNc = calculateAmalfiPrice(ncAmalfi);
+    expect(Math.round((pbNc.priceAdjusted + pbNc.tax) * 100) / 100).toBe(pbNc.total);
+    expect(Math.round(pbNc.priceAdjusted * 0.13 * 100) / 100).toBe(pbNc.tax);
+
+    const renoCapri = createDefaultQuoteConfig('Capri');
+    renoCapri.projectType = 'renovation';
+    renoCapri.discountType = 'percent';
+    renoCapri.discountValue = 7.5;
+    renoCapri.surchargeType = 'dollar';
+    renoCapri.surchargeValue = 123.45;
+    const pbReno = calculateCapriPrice(renoCapri);
+    expect(Math.round((pbReno.subtotal + pbReno.surchargeAmount - pbReno.discountAmount) * 100) / 100).toBe(
+      pbReno.priceAdjusted
+    );
+    expect(Math.round((pbReno.priceAdjusted + pbReno.tax) * 100) / 100).toBe(pbReno.total);
+
+    // Multi-option rollup: Combined Pre-Tax + Combined HST === Grand Total
+    const priced = priceQuoteOptions([
+      { tabId: 'o1', tabName: 'Opt 1', config: ncAmalfi },
+      { tabId: 'o2', tabName: 'Opt 2', config: renoCapri },
+    ]);
+    const summary = summarizeQuoteTotals(priced.options);
+    expect(priced.preTaxTotal).toBe(summary.preTaxTotal);
+    expect(priced.taxTotal).toBe(summary.taxTotal);
+    expect(priced.grandTotal).toBe(summary.grandTotal);
+    expect(Math.round((priced.preTaxTotal + priced.taxTotal) * 100) / 100).toBe(priced.grandTotal);
   });
 });

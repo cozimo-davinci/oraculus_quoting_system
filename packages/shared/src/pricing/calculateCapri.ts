@@ -20,6 +20,7 @@ import { lookupStandardBasePrice, resolveCapriJambExtensionPrice } from '../cata
 import { BASE_CATALOG, type EffectiveCatalog } from '../catalog/effectiveCatalog';
 
 const { locksets } = capriPriceList;
+const round2 = (n: number): number => Math.round(n * 100) / 100;
 
 export interface DetailedDoorPricing {
   breakdown: PriceBreakdown;
@@ -218,7 +219,7 @@ export function calculateCapriDetailed(
   let m_glazing = 0;
   let m_install = 0;
   let m_blinds = 0;
-  const m_screen = retractableScreenRetailTotal;
+  const m_screen = round2(retractableScreenRetailTotal);
 
   let discountAmount = 0;
   let surchargeAmount = 0;
@@ -229,76 +230,77 @@ export function calculateCapriDetailed(
     // the New Construction formula ((raw / 2) / (1 - margin)) is applied to the combined door subtotal.
     const ncScale = 1 / 2 / (1 - rates.newConstructionDefaultMargin);
 
-    m_base = base * doorQuantity;
-    m_colors = colorCost * doorQuantity;
-    m_frame = extTotal * doorQuantity;
-    m_transom = transomCost * doorQuantity;
-    m_sidelites = sideliteCost * doorQuantity;
-    m_options = optCost * doorQuantity;
-    m_glazing = glazingCost * doorQuantity;
-    m_blinds = blindsCost * doorQuantity;
+    m_base = round2(base * doorQuantity);
+    m_colors = round2(colorCost * doorQuantity);
+    m_frame = round2(extTotal * doorQuantity);
+    m_transom = round2(transomCost * doorQuantity);
+    m_sidelites = round2(sideliteCost * doorQuantity);
+    m_options = round2(optCost * doorQuantity);
+    m_glazing = round2(glazingCost * doorQuantity);
+    m_blinds = round2(blindsCost * doorQuantity);
 
     if (includeNewConstructionInstall) {
       const margin = Math.min(0.85, Math.max(0.05, Number(installMargin ?? rates.newConstructionDefaultMargin)));
       rawInstallerPayoutPerDoor = calculateNewConstructionInstallPayout(config, catalog);
-      m_install = (rawInstallerPayoutPerDoor / (1 - margin)) * doorQuantity;
+      m_install = round2((rawInstallerPayoutPerDoor / (1 - margin)) * doorQuantity);
     }
 
     const rawDoorRowsTotal =
       m_base + m_colors + m_frame + m_transom + m_sidelites + m_options + m_glazing + m_blinds;
 
-    netPrice = rawDoorRowsTotal * ncScale + m_install + m_screen;
+    netPrice = round2(rawDoorRowsTotal * ncScale + m_install + m_screen);
     subtotalDisplay = netPrice;
     priceAdjusted = netPrice;
-    tax = netPrice * rates.hstRate;
-    finalPrice = netPrice + tax;
+    tax = round2(priceAdjusted * rates.hstRate);
+    finalPrice = round2(priceAdjusted + tax);
   } else {
     const markup = rates.renovationMarkup;
     rawInstallerPayoutPerDoor = catalog.capriInstallPrices[panels][installationType] || 0;
 
-    m_base = base * markup * doorQuantity;
-    m_frame = extTotal * markup * doorQuantity;
-    m_transom = transomCost * markup * doorQuantity;
-    m_sidelites = sideliteCost * markup * doorQuantity;
-    m_colors = colorCost * markup * doorQuantity;
-    m_options = optCost * markup * doorQuantity;
-    m_glazing = glazingCost * markup * doorQuantity;
-    m_install = rawInstallerPayoutPerDoor * markup * doorQuantity;
-    m_blinds = blindsCost * markup * doorQuantity;
+    m_base = round2(base * markup * doorQuantity);
+    m_frame = round2(extTotal * markup * doorQuantity);
+    m_transom = round2(transomCost * markup * doorQuantity);
+    m_sidelites = round2(sideliteCost * markup * doorQuantity);
+    m_colors = round2(colorCost * markup * doorQuantity);
+    m_options = round2(optCost * markup * doorQuantity);
+    m_glazing = round2(glazingCost * markup * doorQuantity);
+    m_install = round2(rawInstallerPayoutPerDoor * markup * doorQuantity);
+    m_blinds = round2(blindsCost * markup * doorQuantity);
 
-    netPrice =
+    netPrice = round2(
       m_base +
-      m_frame +
-      m_transom +
-      m_sidelites +
-      m_colors +
-      m_options +
-      m_install +
-      m_glazing +
-      m_blinds +
-      m_screen;
+        m_frame +
+        m_transom +
+        m_sidelites +
+        m_colors +
+        m_options +
+        m_install +
+        m_glazing +
+        m_blinds +
+        m_screen
+    );
 
     if (config.surchargeType === 'percent') {
-      surchargeAmount = netPrice * (surchargeValue / 100);
+      surchargeAmount = round2(netPrice * (surchargeValue / 100));
     } else {
-      surchargeAmount = surchargeValue;
+      surchargeAmount = round2(surchargeValue);
     }
 
     const includeScreenInDiscount = discountRetractableScreen !== false;
     const discountableBase = includeScreenInDiscount
-      ? netPrice + surchargeAmount
-      : Math.max(0, netPrice - m_screen + surchargeAmount);
+      ? round2(netPrice + surchargeAmount)
+      : round2(Math.max(0, netPrice - m_screen + surchargeAmount));
 
     if (config.discountType === 'percent') {
-      discountAmount = discountableBase * (discountValue / 100);
+      discountAmount = round2(discountableBase * (discountValue / 100));
     } else {
-      discountAmount = Math.min(discountValue, discountableBase);
+      discountAmount = round2(Math.min(discountValue, discountableBase));
     }
 
-    priceAdjusted = Math.max(0, netPrice + surchargeAmount - discountAmount);
+    priceAdjusted = round2(Math.max(0, netPrice + surchargeAmount - discountAmount));
     subtotalDisplay = netPrice;
-    tax = priceAdjusted * rates.hstRate;
-    finalPrice = priceAdjusted + tax;
+    tax = round2(priceAdjusted * rates.hstRate);
+    finalPrice = round2(priceAdjusted + tax);
   }
 
   return {

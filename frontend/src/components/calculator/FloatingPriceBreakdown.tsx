@@ -1,6 +1,6 @@
 import { Suspense, useMemo, useState } from 'react';
 import { motion, useDragControls } from 'motion/react';
-import { calculateDoorPrice, hasRoleAtLeast } from '@sliding-doors/shared';
+import { calculateDoorPrice, summarizeQuoteTotals, hasRoleAtLeast } from '@sliding-doors/shared';
 import { GripHorizontal, FileText, DollarSign } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import {
@@ -70,15 +70,35 @@ function FloatingPriceBreakdownInner({
       const pb = calculateDoorPrice(tab.config, catalog);
       return { tab, pb };
     });
-    const preTax = items.reduce((s, i) => s + i.pb.priceAdjusted, 0);
-    const tax = items.reduce((s, i) => s + i.pb.tax, 0);
-    const grandTotal = items.reduce((s, i) => s + i.pb.total, 0);
+    const { preTaxTotal: preTax, taxTotal: tax, grandTotal } = summarizeQuoteTotals(
+      items.map((item) => ({ priceBreakdown: item.pb })),
+      catalog.rates.hstRate
+    );
     return { items, preTax, tax, grandTotal };
   }, [allTabs, catalog]);
 
   if (!priceBreakdown) return null;
 
   const isAdmin = hasRoleAtLeast(user?.role, 'admin');
+  const hstPctLabel = `${Number((catalog.rates.hstRate * 100).toFixed(2))}%`;
+  const hasDiscount = config.projectType === 'renovation' && priceBreakdown.discountAmount > 0;
+  const hasSurcharge = config.projectType === 'renovation' && priceBreakdown.surchargeAmount > 0;
+  const priceBeforeDiscount = Math.round((priceBreakdown.subtotal + priceBreakdown.surchargeAmount) * 100) / 100;
+  const discountPctLabel = (() => {
+    if (!hasDiscount) return null;
+    if (config.discountType === 'percent' && config.discountValue > 0) {
+      return `${Number((Math.round(config.discountValue * 100) / 100).toFixed(2))}%`;
+    }
+    if (priceBeforeDiscount > 0) {
+      const eff = Math.round((priceBreakdown.discountAmount / priceBeforeDiscount) * 10000) / 100;
+      return `${Number(eff.toFixed(2))}%`;
+    }
+    return null;
+  })();
+  const surchargePctLabel =
+    hasSurcharge && config.surchargeType === 'percent' && config.surchargeValue > 0
+      ? `${Number((Math.round(config.surchargeValue * 100) / 100).toFixed(2))}%`
+      : null;
 
   if (isMinimized) {
     return (
@@ -250,36 +270,70 @@ function FloatingPriceBreakdownInner({
               {(config.projectType === 'renovation' || (config.projectType === 'new' && priceBreakdown.installation > 0)) && (
                 <div className="flex justify-between py-1 border-b border-border/60">
                   <span className="text-muted-foreground">
-                    {config.projectType === 'new'
-                      ? config.isLongDistanceInstall
-                        ? 'Long-Distance Installation'
-                        : 'New Construction Installation'
-                      : `Installation (${config.installationType})`}
+                    {config.projectType === 'new' && config.isLongDistanceInstall
+                      ? 'Long-Distance Installation'
+                      : 'Installation'}
                   </span>
                   <span className="font-mono font-medium">${priceBreakdown.installation.toFixed(2)}</span>
                 </div>
               )}
 
-              <div className="flex justify-between pt-2 font-bold text-primary text-sm">
-                <span>Subtotal {config.projectType === 'new' ? '(Calculated)' : '(Net)'}</span>
-                <span className="font-mono">${priceBreakdown.subtotal.toFixed(2)}</span>
-              </div>
-
-              {config.projectType === 'renovation' && priceBreakdown.surchargeAmount > 0 && (
-                <div className="flex justify-between text-destructive">
-                  <span>Surcharge</span>
-                  <span className="font-mono">+${priceBreakdown.surchargeAmount.toFixed(2)}</span>
-                </div>
-              )}
-              {config.projectType === 'renovation' && priceBreakdown.discountAmount > 0 && (
-                <div className="flex justify-between text-emerald-600 dark:text-emerald-400">
-                  <span>Discount</span>
-                  <span className="font-mono">-${priceBreakdown.discountAmount.toFixed(2)}</span>
+              {hasDiscount ? (
+                <>
+                  {hasSurcharge ? (
+                    <>
+                      <div className="flex justify-between pt-2 font-semibold text-foreground text-sm">
+                        <span>Subtotal</span>
+                        <span className="font-mono">${priceBreakdown.subtotal.toFixed(2)}</span>
+                      </div>
+                      <div className="flex justify-between text-destructive">
+                        <span>Surcharge{surchargePctLabel ? ` (${surchargePctLabel})` : ''}</span>
+                        <span className="font-mono">+${priceBreakdown.surchargeAmount.toFixed(2)}</span>
+                      </div>
+                      <div className="flex justify-between pt-1 font-semibold text-foreground text-sm">
+                        <span>Price Before Discount</span>
+                        <span className="font-mono">${priceBeforeDiscount.toFixed(2)}</span>
+                      </div>
+                    </>
+                  ) : (
+                    <div className="flex justify-between pt-2 font-semibold text-foreground text-sm">
+                      <span>Price Before Discount</span>
+                      <span className="font-mono">${priceBreakdown.subtotal.toFixed(2)}</span>
+                    </div>
+                  )}
+                  <div className="flex justify-between text-emerald-600 dark:text-emerald-400 font-medium">
+                    <span>Discount{discountPctLabel ? ` (${discountPctLabel})` : ''}</span>
+                    <span className="font-mono">-${priceBreakdown.discountAmount.toFixed(2)}</span>
+                  </div>
+                  <div className="flex justify-between pt-1.5 border-t border-border/60 font-bold text-primary text-sm">
+                    <span>Discounted Total (Pre-Tax)</span>
+                    <span className="font-mono">${priceBreakdown.priceAdjusted.toFixed(2)}</span>
+                  </div>
+                </>
+              ) : hasSurcharge ? (
+                <>
+                  <div className="flex justify-between pt-2 font-semibold text-foreground text-sm">
+                    <span>Subtotal</span>
+                    <span className="font-mono">${priceBreakdown.subtotal.toFixed(2)}</span>
+                  </div>
+                  <div className="flex justify-between text-destructive">
+                    <span>Surcharge{surchargePctLabel ? ` (${surchargePctLabel})` : ''}</span>
+                    <span className="font-mono">+${priceBreakdown.surchargeAmount.toFixed(2)}</span>
+                  </div>
+                  <div className="flex justify-between pt-1.5 border-t border-border/60 font-bold text-primary text-sm">
+                    <span>Adjusted Subtotal (Pre-Tax)</span>
+                    <span className="font-mono">${priceBreakdown.priceAdjusted.toFixed(2)}</span>
+                  </div>
+                </>
+              ) : (
+                <div className="flex justify-between pt-2 font-bold text-primary text-sm">
+                  <span>Subtotal</span>
+                  <span className="font-mono">${priceBreakdown.subtotal.toFixed(2)}</span>
                 </div>
               )}
 
               <div className="flex justify-between text-muted-foreground pt-1">
-                <span>HST (13%)</span>
+                <span>HST ({hstPctLabel})</span>
                 <span className="font-mono">${priceBreakdown.tax.toFixed(2)}</span>
               </div>
 
@@ -306,9 +360,12 @@ function FloatingPriceBreakdownInner({
                     {tab.config.activeSeries} &bull; {tab.config.panels}-Panel &bull; Qty {tab.config.doorQuantity}
                   </div>
                 </div>
-                <span className="font-mono font-bold text-foreground shrink-0">
-                  ${pb.total.toFixed(2)}
-                </span>
+                <div className="text-right shrink-0">
+                  <div className="font-mono font-bold text-foreground">
+                    ${pb.priceAdjusted.toFixed(2)}
+                  </div>
+                  <div className="text-[10px] text-muted-foreground">pre-tax</div>
+                </div>
               </div>
             ))}
             <div className="pt-2 border-t border-border space-y-1">
@@ -317,7 +374,7 @@ function FloatingPriceBreakdownInner({
                 <span className="font-mono">${quoteRollup.preTax.toFixed(2)}</span>
               </div>
               <div className="flex justify-between text-muted-foreground">
-                <span>Combined HST (13%)</span>
+                <span>Combined HST ({hstPctLabel})</span>
                 <span className="font-mono">${quoteRollup.tax.toFixed(2)}</span>
               </div>
               <div className="flex justify-between items-baseline pt-1.5 text-base font-bold text-foreground">

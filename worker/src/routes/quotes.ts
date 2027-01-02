@@ -11,6 +11,7 @@ import {
   SaveQuotePayloadSchema,
   UpdateQuoteMetaSchema,
   priceQuoteOptions,
+  summarizeQuoteTotals,
 } from '@sliding-doors/shared';
 import type { Env, AppVariables } from '../env';
 import { logJson } from '../env';
@@ -1014,6 +1015,8 @@ async function handleQuotePdfExport(
       return c.json({ error: 'No matching quote options found for PDF export' }, 400);
     }
 
+    const activeCatalog = await getActiveCatalog(c.env);
+
     // For chunked exports, compute the authoritative Grand Total across all selected options (never client-supplied)
     const grandTotalSourceOptions =
       chunkOpts?.allOptionIds && chunkOpts.allOptionIds.length > 0
@@ -1025,8 +1028,7 @@ async function handleQuotePdfExport(
     const exportGrandTotal =
       grandTotalSourceOptions.length === hydrated.options.length
         ? hydrated.liveTotal
-        : Math.round(grandTotalSourceOptions.reduce((sum, opt) => sum + Number(opt.priceBreakdown?.total || 0), 0) * 100) /
-          100;
+        : summarizeQuoteTotals(grandTotalSourceOptions, activeCatalog.rates.hstRate).grandTotal;
 
     let salesRepName: string | undefined;
     if (includeRepName && hydrated.quote.assignedTo) {
@@ -1040,7 +1042,11 @@ async function handleQuotePdfExport(
       }
     }
 
-    const activeCatalog = await getActiveCatalog(c.env);
+    const isFinalChunk =
+      chunkOpts?.totalChunks !== undefined &&
+      chunkOpts.totalChunks > 1 &&
+      chunkOpts.chunkIndex === chunkOpts.totalChunks - 1;
+
     const origin = new URL(c.req.url).origin;
     const { pdfResponse, cacheHit } = await renderQuotePdfBytes(
       c.env,
@@ -1067,6 +1073,7 @@ async function handleQuotePdfExport(
         optionOffset: chunkOpts?.optionOffset,
         totalOptionsCount: chunkOpts?.totalOptionsCount,
         suppressFooter: chunkOpts?.suppressFooter,
+        summaryOptions: isFinalChunk ? grandTotalSourceOptions : undefined,
       },
       requestId,
       origin,

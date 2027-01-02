@@ -42,6 +42,25 @@ export function calculateDoorPrice(
 }
 
 /**
+ * Computes authoritative combined pre-tax total, HST tax, and after-tax grand total
+ * across a list of priced quote options (penny-exact: preTaxTotal + taxTotal === grandTotal).
+ */
+export function summarizeQuoteTotals(
+  options: Array<{ priceBreakdown?: Pick<PriceBreakdown, 'priceAdjusted' | 'subtotal'> }>,
+  hstRate: number = BASE_CATALOG.rates.hstRate
+): { preTaxTotal: number; taxTotal: number; grandTotal: number } {
+  const preTaxTotal = round2(
+    options.reduce(
+      (sum, opt) => sum + Number(opt.priceBreakdown?.priceAdjusted ?? opt.priceBreakdown?.subtotal ?? 0),
+      0
+    )
+  );
+  const taxTotal = round2(preTaxTotal * hstRate);
+  const grandTotal = round2(preTaxTotal + taxTotal);
+  return { preTaxTotal, taxTotal, grandTotal };
+}
+
+/**
  * Reprices an entire multi-option quote against the active EffectiveCatalog.
  */
 export function priceQuoteOptions(
@@ -50,6 +69,8 @@ export function priceQuoteOptions(
 ): {
   catalogVersion: string;
   options: PricedOptionTab[];
+  preTaxTotal: number;
+  taxTotal: number;
   grandTotal: number;
 } {
   const effective = catalog ?? BASE_CATALOG;
@@ -61,12 +82,14 @@ export function priceQuoteOptions(
     priceBreakdown: calculateDoorPrice(opt.config, effective),
   }));
 
-  const grandTotal = priced.reduce((sum, opt) => sum + (opt.priceBreakdown.total || 0), 0);
+  const { preTaxTotal, taxTotal, grandTotal } = summarizeQuoteTotals(priced, effective.rates.hstRate);
 
   return {
     catalogVersion: catalog ? catalog.version : CATALOG_VERSION,
     options: priced,
-    grandTotal: round2(grandTotal),
+    preTaxTotal,
+    taxTotal,
+    grandTotal,
   };
 }
 

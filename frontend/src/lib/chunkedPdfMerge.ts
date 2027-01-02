@@ -1,4 +1,4 @@
-import { PDF_CHUNK_SIZE } from '@sliding-doors/shared';
+import { PDF_CHUNK_SIZE, PDF_VALIDITY_TEXT } from '@sliding-doors/shared';
 
 export interface ChunkMergeProgress {
   completedChunks: number;
@@ -46,6 +46,7 @@ export async function mergePdfChunksWithPageNumbers(
   const totalPages = pages.length;
   const accentColor = rgb(44 / 255, 74 / 255, 82 / 255); // #2c4a52
   const textColor = rgb(136 / 255, 136 / 255, 136 / 255); // #888
+  const validityColor = rgb(100 / 255, 116 / 255, 139 / 255); // #64748b
 
   for (let i = 0; i < totalPages; i++) {
     const page = pages[i];
@@ -56,6 +57,23 @@ export async function mergePdfChunksWithPageNumbers(
     const rightMargin = 28;
     const x = Math.max(20, width - rightMargin - textWidth);
     const y = 16;
+
+    // Centered quote validity notice (non-colliding with right-aligned page numbers)
+    const validityFontSize = 8.5;
+    const validityWidth = font.widthOfTextAtSize(PDF_VALIDITY_TEXT, validityFontSize);
+    const maxCenterRight = x - 20;
+    const centeredX = (width - validityWidth) / 2;
+    const safeValidityX =
+      centeredX + validityWidth <= maxCenterRight
+        ? Math.max(20, centeredX)
+        : Math.max(20, maxCenterRight - validityWidth);
+    page.drawText(PDF_VALIDITY_TEXT, {
+      x: safeValidityX,
+      y,
+      size: validityFontSize,
+      font,
+      color: validityColor,
+    });
 
     // Matching top rule above footer text
     page.drawRectangle({

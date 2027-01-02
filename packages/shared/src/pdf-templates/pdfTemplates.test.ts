@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { renderQuoteHtml, PDF_TEMPLATE_VERSION } from './index';
+import { renderQuoteHtml, PDF_TEMPLATE_VERSION, PDF_FOOTER_TEMPLATE, PDF_VALIDITY_TEXT } from './index';
 import { createDefaultQuoteConfig } from '../contracts/index';
 import { priceQuoteOptions } from '../pricing/index';
 
@@ -32,12 +32,20 @@ describe('Phase A PDF Templates — Spec Cleanup, Notes Placement, Bi-Part, RSO,
       includePricing: true,
     });
 
-    expect(PDF_TEMPLATE_VERSION).toBe('2026.5');
+    expect(PDF_TEMPLATE_VERSION).toBe('2026.6');
     // Font stack preserved
     expect(html).toContain("'Outfit'");
-    // New Construction PDF explicitly labels net subtotal and margin adjustment
-    expect(html).toContain('Subtotal (New Construction Net)');
-    expect(html).toContain('Builder / New Construction Net Adjustment');
+    // Project Type remains in Door Specifications, but Pricing Breakdown omits New Construction/Builder adjustment lines
+    expect(html).toContain('Project Type');
+    expect(html).toContain('New Construction');
+    expect(html).not.toContain('Subtotal (New Construction Net)');
+    expect(html).not.toContain('Builder / New Construction Net Adjustment');
+    expect(html).not.toContain('Door &amp; Options (Builder Net)');
+    expect(html).not.toContain('(Flat Retail)');
+    // Centered validity notice is embedded in every page footer template
+    expect(PDF_FOOTER_TEMPLATE).toContain(PDF_VALIDITY_TEXT);
+    expect(PDF_FOOTER_TEMPLATE).toContain('text-align: center');
+    expect(PDF_FOOTER_TEMPLATE).toContain('class="pageNumber"');
 
     // General Project Notes on Page 1 BEFORE first option section
     const heroIdx = html.indexOf('class="hero"');
@@ -249,6 +257,7 @@ describe('Phase A PDF Templates — Spec Cleanup, Notes Placement, Bi-Part, RSO,
       quoteName: '100-Door Tower Project',
       catalogVersion: priced.catalogVersion,
       options: priced.options.slice(90, 100),
+      summaryOptions: priced.options,
       grandTotal: priced.grandTotal,
       chunkIndex: 6,
       totalChunks: 7,
@@ -268,10 +277,15 @@ describe('Phase A PDF Templates — Spec Cleanup, Notes Placement, Bi-Part, RSO,
     expect(chunk1).toContain('<div class="option-num">16</div>');
     expect(chunk1).not.toContain('Combined Grand Total');
 
-    // Final chunk has Option 100 + Combined Grand Total (100 Options) + Validity
+    // Final chunk has Option 100 + dedicated Final Price Summary page with all 100 options + Combined Grand Total
     expect(chunkLast).toContain('<div class="option-num">100</div>');
+    expect(chunkLast).toContain('<div class="page-break"></div>\n            <div class="section summary-page">');
+    expect(chunkLast).toContain('Final Price Summary');
+    expect(chunkLast).toContain('Door 1');
+    expect(chunkLast).toContain('Door 100');
+    expect(chunkLast).toContain('Combined Pre-Tax Total');
     expect(chunkLast).toContain('Combined Grand Total (100 Options');
-    expect(chunkLast).toContain('This quote is valid for 14 days');
+    expect(chunkLast).toContain(PDF_VALIDITY_TEXT);
 
     // Performance budget: pricing + chunk HTML renders well under 2 seconds even in CI/dev
     expect(elapsedMs).toBeLessThan(2000);
@@ -308,5 +322,53 @@ describe('Phase A PDF Templates — Spec Cleanup, Notes Placement, Bi-Part, RSO,
         expect(html).not.toContain('(ES)');
       }
     }
+  });
+
+  it('renders Renovation Discount flow (Price Before Discount -> Discount % + $ -> Discounted Total -> HST -> Total) and dedicated multi-option Final Price Summary page', () => {
+    const pctOpt = createDefaultQuoteConfig('Capri');
+    pctOpt.projectType = 'renovation';
+    pctOpt.discountType = 'percent';
+    pctOpt.discountValue = 10;
+
+    const dollarOpt = createDefaultQuoteConfig('Amalfi');
+    dollarOpt.projectType = 'renovation';
+    dollarOpt.discountType = 'dollar';
+    dollarOpt.discountValue = 500;
+
+    const priced = priceQuoteOptions([
+      { tabId: 'r1', tabName: 'Main Patio', config: pctOpt },
+      { tabId: 'r2', tabName: 'Garden Walkout', config: dollarOpt },
+    ]);
+
+    const html = renderQuoteHtml({
+      quoteId: 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee',
+      quoteName: 'Renovation Discount Summary Test',
+      catalogVersion: priced.catalogVersion,
+      options: priced.options,
+      grandTotal: priced.grandTotal,
+      includePricing: true,
+    });
+
+    // Percent discount order check
+    const beforeIdx = html.indexOf('Price Before Discount');
+    const discIdx = html.indexOf('Discount (10%)');
+    const discTotalIdx = html.indexOf('Discounted Total (Pre-Tax)');
+    const hstIdx = html.indexOf('HST (13%)', discTotalIdx);
+    const totalIdx = html.indexOf('Option Total', hstIdx);
+    expect(beforeIdx).toBeGreaterThan(-1);
+    expect(discIdx).toBeGreaterThan(beforeIdx);
+    expect(discTotalIdx).toBeGreaterThan(discIdx);
+    expect(hstIdx).toBeGreaterThan(discTotalIdx);
+    expect(totalIdx).toBeGreaterThan(hstIdx);
+
+    // Fixed dollar discount also shows percentage alongside dollar value
+    expect(html).toMatch(/Discount \(\d+(\.\d+)?%\)/);
+
+    // Dedicated Final Price Summary page starts on a new page with itemized pre-tax totals
+    expect(html).toContain('<div class="page-break"></div>\n            <div class="section summary-page">');
+    expect(html).toContain('Final Price Summary');
+    expect(html).toContain('Itemized Pre-Tax Totals');
+    expect(html).toContain('Combined Pre-Tax Total');
+    expect(html).toContain('Combined Grand Total (2 Options, incl. 13% HST)');
   });
 });

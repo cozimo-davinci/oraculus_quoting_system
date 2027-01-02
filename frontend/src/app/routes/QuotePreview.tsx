@@ -3,6 +3,7 @@ import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import {
   PDF_GET_OPTIONS_THRESHOLD,
   PDF_CHUNK_THRESHOLD,
+  summarizeQuoteTotals,
   type PricedOptionTab,
 } from '@sliding-doors/shared';
 import { renderQuoteHtml } from '@sliding-doors/shared/pdf-templates';
@@ -476,7 +477,7 @@ export default function QuotePreview() {
     if (!selectedOptionIds || displayedOptions.length === hydrated.options.length) {
       return hydrated.liveTotal;
     }
-    return Math.round(displayedOptions.reduce((sum, opt) => sum + Number(opt.priceBreakdown?.total || 0), 0) * 100) / 100;
+    return summarizeQuoteTotals(displayedOptions).grandTotal;
   }, [hydrated, selectedOptionIds, displayedOptions]);
 
   const renderedHtml = useMemo(() => {

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, type FocusEvent, type ReactNode } from 'react';
 import { DropdownMenu } from 'radix-ui';
 import { AnimatePresence, motion } from 'motion/react';
-import { calculateDoorPrice } from '@sliding-doors/shared';
+import { calculateDoorPrice, summarizeQuoteTotals } from '@sliding-doors/shared';
 import {
   Save,
   Sliders,
@@ -110,7 +110,8 @@ export function CalculatorHeader({
   const activeOptionTab = allTabs.find((t) => t.id === config.activeOptionTabId) || allTabs[0];
 
   const grandTotalInclTax = useMemo(() => {
-    return allTabs.reduce((sum, tab) => sum + (calculateDoorPrice(tab.config, catalog).total || 0), 0);
+    const priced = allTabs.map((tab) => ({ priceBreakdown: calculateDoorPrice(tab.config, catalog) }));
+    return summarizeQuoteTotals(priced, catalog.rates.hstRate).grandTotal;
   }, [allTabs, catalog]);
 
   const effectiveCanEdit = canEdit && !isEditLocked;

@@ -301,6 +301,7 @@ export const CopyLineItemToQuotesSchema = z.object({
 
 export const PDF_CHUNK_SIZE = 15;
 export const PDF_CHUNK_THRESHOLD = 20;
+export const PDF_VALIDITY_TEXT = 'This quote is valid for 14 days from issue date.';
 
 export const QuotePdfPostSchema = z.object({
   optionIds: z.array(z.string().min(1).max(80)).min(1).max(MAX_QUOTE_OPTIONS).optional(),

@@ -1,4 +1,6 @@
-import type { PricedOptionTab } from '../pricing/types';
+import type { PricedOptionTab, PriceBreakdown, QuoteConfig } from '../pricing/types';
+import { summarizeQuoteTotals } from '../pricing/index';
+import { PDF_VALIDITY_TEXT } from '../contracts/index';
 import { renderDoorSvg, renderSharedDoorSvgDefs } from '../svg/renderDoorSvg';
 import { CCWD_LOGO_DATA_URI } from './logoDataUri';
 import {
@@ -8,12 +10,19 @@ import {
   parseGlazingSpec,
 } from '../catalog/helpers';
 
-export const PDF_TEMPLATE_VERSION = '2026.5';
+export const PDF_TEMPLATE_VERSION = '2026.6';
+export { PDF_VALIDITY_TEXT };
 
 export const PDF_FOOTER_TEMPLATE = `
-  <div style="width: 100%; font-size: 10px; font-family: system-ui, -apple-system, sans-serif; color: #888; padding-right: 30px; text-align: right;">
-    <div style="display: inline-block; padding: 4px 10px 0 10px; border-top: 3px solid #2c4a52;">
-      Page <span class="pageNumber"></span> of <span class="totalPages"></span>
+  <div style="width: 100%; padding: 0 24px 6px 24px; box-sizing: border-box; font-size: 9.5px; font-family: system-ui, -apple-system, sans-serif; color: #64748b; display: flex; align-items: flex-end; justify-content: space-between; gap: 12px;">
+    <div style="width: 115px; flex-shrink: 0;"></div>
+    <div style="flex: 1; text-align: center; padding-top: 4px; color: #64748b; white-space: nowrap;">
+      ${PDF_VALIDITY_TEXT}
+    </div>
+    <div style="width: 115px; flex-shrink: 0; text-align: right; color: #888;">
+      <div style="display: inline-block; padding: 4px 10px 0 10px; border-top: 3px solid #2c4a52; white-space: nowrap;">
+        Page <span class="pageNumber"></span> of <span class="totalPages"></span>
+      </div>
     </div>
   </div>
 `;
@@ -44,6 +53,8 @@ export interface RenderQuotePdfInput {
   optionOffset?: number;
   totalOptionsCount?: number;
   suppressFooter?: boolean;
+  /** Complete list of options for the Final Price Summary page when rendering the closing chunk. */
+  summaryOptions?: PricedOptionTab[];
 }
 
 export function escapeHtml(value: unknown): string {
@@ -59,6 +70,41 @@ export function escapeHtml(value: unknown): string {
 function money(n: number | undefined): string {
   const safe = Number.isFinite(n) ? Number(n) : 0;
   return `$${safe.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function formatPercentLabel(pct: number): string {
+  const rounded = round2(pct);
+  return `${Number(rounded.toFixed(2))}%`;
+}
+
+function getDiscountPercentLabel(
+  config: Pick<QuoteConfig, 'discountType' | 'discountValue'>,
+  pb: Pick<PriceBreakdown, 'subtotal' | 'surchargeAmount' | 'discountAmount'>
+): string | null {
+  if (pb.discountAmount <= 0) return null;
+  if (config.discountType === 'percent' && config.discountValue > 0) {
+    return formatPercentLabel(config.discountValue);
+  }
+  const base = pb.subtotal + pb.surchargeAmount;
+  if (base > 0) {
+    return formatPercentLabel((pb.discountAmount / base) * 100);
+  }
+  return null;
+}
+
+function getSurchargePercentLabel(
+  config: Pick<QuoteConfig, 'surchargeType' | 'surchargeValue'>,
+  pb: Pick<PriceBreakdown, 'surchargeAmount'>
+): string | null {
+  if (pb.surchargeAmount <= 0) return null;
+  if (config.surchargeType === 'percent' && config.surchargeValue > 0) {
+    return formatPercentLabel(config.surchargeValue);
+  }
+  return null;
 }
 
 const PRECOMPILED_PDF_CSS = `
@@ -199,11 +245,25 @@ const PRECOMPILED_PDF_CSS = `
   .spec-grid-wide { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px 18px; font-size: 12.5px; }
   .spec-label { font-size: 10px; text-transform: uppercase; letter-spacing: 0.06em; color: #64748b; font-weight: 600; }
   .spec-val { font-size: 13px; font-weight: 600; color: #0f172a; margin-top: 2px; }
-  .price-row { display: flex; justify-content: space-between; font-size: 13px; padding: 6px 0; border-bottom: 1px dashed #e2e8f0; }
+  .price-row { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; padding: 6px 0; border-bottom: 1px dashed #e2e8f0; }
   .price-row:last-child { border-bottom: none; }
   .price-row.muted { color: #475569; }
+  .price-row.subtotal-divider { border-top: 1px solid #cbd5e1; padding-top: 8px; margin-top: 4px; color: #0f172a; }
+  .price-row.discount-row { color: #047857; font-weight: 600; }
+  .price-row.surcharge-row { color: #b91c1c; font-weight: 600; }
   .price-row.total-row { font-size: 18px; font-weight: 800; color: #2c4a52; padding-top: 10px; border-top: 2px solid #2c4a52; margin-top: 6px; }
   .notes-box { background: #f8fafc; border-left: 4px solid #2c4a52; padding: 12px 14px; border-radius: 8px; font-size: 12.5px; line-height: 1.55; color: #334155; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; orphans: 3; widows: 3; }
+  .summary-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .summary-table th { text-align: left; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: #64748b; padding: 0 8px 10px 8px; border-bottom: 1px solid #e2e8f0; }
+  .summary-table th.num, .summary-table td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  .summary-table td { padding: 10px 8px; border-bottom: 1px dashed #e2e8f0; vertical-align: middle; }
+  .summary-table tr { break-inside: avoid; page-break-inside: avoid; }
+  .summary-table tr:last-child td { border-bottom: none; }
+  .summary-idx { width: 32px; color: #64748b; font-weight: 700; }
+  .summary-item-name { font-weight: 700; color: #0f172a; }
+  .summary-item-meta { font-size: 11px; color: #64748b; margin-top: 2px; }
+  .summary-item-price { font-weight: 700; color: #0f172a; font-size: 13.5px; }
+  .summary-totals-card { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 16px; padding: 16px 20px; margin-top: 16px; }
   .grand-banner {
     background: linear-gradient(135deg, #2c4a52 0%, #1e3339 100%);
     color: #ffffff;
@@ -212,11 +272,12 @@ const PRECOMPILED_PDF_CSS = `
     display: flex;
     justify-content: space-between;
     align-items: center;
-    margin-top: 12px;
+    margin-top: 16px;
   }
   .grand-label { font-size: 12px; text-transform: uppercase; letter-spacing: 0.12em; color: #90ddf0; font-weight: 700; }
-  .grand-val { font-size: 32px; font-weight: 800; }
-  .validity { text-align: center; font-size: 11px; color: #64748b; padding: 20px 44px 28px; border-top: 1px solid #f1f5f9; }
+  .grand-val { font-size: 32px; font-weight: 800; font-variant-numeric: tabular-nums; }
+  .validity-screen-only { text-align: center; font-size: 11px; color: #64748b; padding: 20px 44px 28px; border-top: 1px solid #f1f5f9; }
+  @media print { .validity-screen-only { display: none; } }
   .no-break { page-break-inside: avoid; break-inside: avoid; }
   .page-break { page-break-before: always; break-before: page; }
 `;
@@ -421,20 +482,36 @@ function renderOptionBlock(
         ${
           includePricing
             ? (() => {
-                const rawRowSum = priceLines.reduce((acc, [, amt]) => acc + (Number.isFinite(amt) ? amt : 0), 0);
-                const ncAdjustment = c.projectType === 'new' ? Math.round((pb.subtotal - rawRowSum) * 100) / 100 : 0;
+                const hasDiscount = pb.discountAmount > 0;
+                const hasSurcharge = pb.surchargeAmount > 0;
+                const discountPctLabel = getDiscountPercentLabel(c, pb);
+                const surchargePctLabel = getSurchargePercentLabel(c, pb);
+                const priceBeforeDiscount = round2(pb.subtotal + pb.surchargeAmount);
+
+                let summaryRowsHtml = '';
+                if (hasDiscount) {
+                  if (hasSurcharge) {
+                    summaryRowsHtml += `<div class="price-row subtotal-divider"><span><strong>Subtotal</strong></span><span><strong>${money(pb.subtotal)}</strong></span></div>`;
+                    summaryRowsHtml += `<div class="price-row surcharge-row"><span>Surcharge${surchargePctLabel ? ` (${escapeHtml(surchargePctLabel)})` : ''}</span><span>+${money(pb.surchargeAmount)}</span></div>`;
+                    summaryRowsHtml += `<div class="price-row"><span><strong>Price Before Discount</strong></span><span><strong>${money(priceBeforeDiscount)}</strong></span></div>`;
+                  } else {
+                    summaryRowsHtml += `<div class="price-row subtotal-divider"><span><strong>Price Before Discount</strong></span><span><strong>${money(pb.subtotal)}</strong></span></div>`;
+                  }
+                  summaryRowsHtml += `<div class="price-row discount-row"><span>Discount${discountPctLabel ? ` (${escapeHtml(discountPctLabel)})` : ''}</span><span>-${money(pb.discountAmount)}</span></div>`;
+                  summaryRowsHtml += `<div class="price-row subtotal-divider"><span><strong>Discounted Total (Pre-Tax)</strong></span><span><strong>${money(pb.priceAdjusted)}</strong></span></div>`;
+                } else if (hasSurcharge) {
+                  summaryRowsHtml += `<div class="price-row subtotal-divider"><span><strong>Subtotal</strong></span><span><strong>${money(pb.subtotal)}</strong></span></div>`;
+                  summaryRowsHtml += `<div class="price-row surcharge-row"><span>Surcharge${surchargePctLabel ? ` (${escapeHtml(surchargePctLabel)})` : ''}</span><span>+${money(pb.surchargeAmount)}</span></div>`;
+                  summaryRowsHtml += `<div class="price-row subtotal-divider"><span><strong>Adjusted Subtotal (Pre-Tax)</strong></span><span><strong>${money(pb.priceAdjusted)}</strong></span></div>`;
+                } else {
+                  summaryRowsHtml += `<div class="price-row subtotal-divider"><span><strong>Subtotal</strong></span><span><strong>${money(pb.subtotal)}</strong></span></div>`;
+                }
+
                 return `<div>
                 <div class="card">
                   <div class="card-title">Pricing Breakdown</div>
                   ${priceLines.map(([label, amount]) => `<div class="price-row muted"><span>${escapeHtml(label)}</span><span>${money(amount)}</span></div>`).join('')}
-                  ${
-                    c.projectType === 'new' && Math.abs(ncAdjustment) >= 0.01
-                      ? `<div class="price-row muted"><span>Builder / New Construction Net Adjustment</span><span>${ncAdjustment < 0 ? `-${money(Math.abs(ncAdjustment))}` : `+${money(ncAdjustment)}`}</span></div>`
-                      : ''
-                  }
-                  <div class="price-row"><span><strong>${c.projectType === 'new' ? 'Subtotal (New Construction Net)' : 'Subtotal'}</strong></span><span><strong>${money(pb.subtotal)}</strong></span></div>
-                  ${pb.surchargeAmount > 0 ? `<div class="price-row muted"><span>Surcharge</span><span>+${money(pb.surchargeAmount)}</span></div>` : ''}
-                  ${pb.discountAmount > 0 ? `<div class="price-row muted"><span>Discount</span><span>-${money(pb.discountAmount)}</span></div>` : ''}
+                  ${summaryRowsHtml}
                   <div class="price-row muted"><span>HST (${escapeHtml(hstPctLabel)})</span><span>${money(pb.tax)}</span></div>
                   <div class="price-row total-row"><span>Option Total</span><span>${money(pb.total)}</span></div>
                 </div>
@@ -526,25 +603,79 @@ export function renderQuoteHtml(input: RenderQuotePdfInput): string {
     )
     .join('');
 
+  const summaryItems =
+    input.summaryOptions && input.summaryOptions.length > 0 ? input.summaryOptions : input.options;
+  const rollupTotals = summarizeQuoteTotals(summaryItems, hstRate);
+  const summaryCount = Math.max(totalOptionsCount, summaryItems.length);
+
   const closingHtml = includeClosing
     ? `${
         includePricing && isMulti
-          ? `<div class="section no-break">
-              <div class="grand-banner">
+          ? `<div class="page-break"></div>
+            <div class="section summary-page">
+              <div class="option-header no-break">
+                <div class="option-num">&Sigma;</div>
                 <div>
-                  <div class="grand-label">Combined Grand Total (${totalOptionsCount} Options, incl. ${escapeHtml(hstPctLabel)} HST)</div>
+                  <div class="option-title">Final Price Summary</div>
+                  <div class="option-sub">${summaryCount} Options &bull; Pre-Tax Rollup &amp; Tax Summary</div>
                 </div>
-                <div class="grand-val">${money(input.grandTotal)}</div>
+              </div>
+
+              <div class="card">
+                <div class="card-title">Itemized Pre-Tax Totals</div>
+                <table class="summary-table">
+                  <thead>
+                    <tr>
+                      <th class="summary-idx">#</th>
+                      <th>Line Item</th>
+                      <th class="num">Pre-Tax Total</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    ${summaryItems
+                      .map((opt, i) => {
+                        const cfg = opt.config;
+                        const preTax = Number.isFinite(opt.priceBreakdown?.priceAdjusted)
+                          ? opt.priceBreakdown.priceAdjusted
+                          : opt.priceBreakdown?.subtotal ?? 0;
+                        return `<tr>
+                          <td class="summary-idx">${i + 1}</td>
+                          <td>
+                            <div class="summary-item-name">${escapeHtml(opt.tabName || `Option ${i + 1}`)}</div>
+                            <div class="summary-item-meta">${escapeHtml(cfg.activeSeries)} Series &bull; ${escapeHtml(cfg.panels)}-Panel &bull; Qty ${escapeHtml(cfg.doorQuantity)}</div>
+                          </td>
+                          <td class="num summary-item-price">${money(preTax)}</td>
+                        </tr>`;
+                      })
+                      .join('')}
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="no-break">
+                <div class="summary-totals-card">
+                  <div class="price-row">
+                    <span><strong>Combined Pre-Tax Total</strong></span>
+                    <span><strong>${money(rollupTotals.preTaxTotal)}</strong></span>
+                  </div>
+                  <div class="price-row muted">
+                    <span>HST (${escapeHtml(hstPctLabel)})</span>
+                    <span>${money(rollupTotals.taxTotal)}</span>
+                  </div>
+                </div>
+
+                <div class="grand-banner">
+                  <div>
+                    <div class="grand-label">Combined Grand Total (${summaryCount} Options, incl. ${escapeHtml(hstPctLabel)} HST)</div>
+                  </div>
+                  <div class="grand-val">${money(rollupTotals.grandTotal)}</div>
+                </div>
               </div>
             </div>`
           : ''
       }
 
-      ${
-        includePricing
-          ? `<div class="validity">This quote is valid for 14 days from issue date.</div>`
-          : ''
-      }`
+      <div class="validity-screen-only">${escapeHtml(PDF_VALIDITY_TEXT)}</div>`
     : '';
 
   return `<!DOCTYPE html>

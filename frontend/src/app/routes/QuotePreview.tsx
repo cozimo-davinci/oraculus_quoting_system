@@ -146,6 +146,31 @@ const MOBILE_DOC_VIEW_CSS = `
     .card {
       padding: 14px !important;
     }
+    .notes-pass--horizontal {
+      flex-direction: column !important;
+    }
+    .notes-pass-main {
+      border-right: 1px solid #e5e7eb !important;
+      border-bottom: none !important;
+      border-radius: 14px 14px 0 0 !important;
+      padding: 14px !important;
+    }
+    .notes-pass-tear-v {
+      display: none !important;
+    }
+    .notes-pass-stub-v {
+      width: 100% !important;
+      border-left: 1px solid #e5e7eb !important;
+      border-top: 1.5px dashed #cbd5e1 !important;
+      border-radius: 0 0 14px 14px !important;
+      padding: 12px 14px !important;
+    }
+    .notes-pass-body {
+      padding: 14px 14px 12px 14px !important;
+    }
+    .notes-pass-stub-h {
+      padding: 10px 14px 12px 14px !important;
+    }
     .grand-banner {
       flex-direction: column !important;
       align-items: flex-start !important;

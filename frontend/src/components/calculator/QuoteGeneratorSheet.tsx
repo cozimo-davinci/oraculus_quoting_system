@@ -65,14 +65,14 @@ function QuoteGeneratorSheetInner({
     const [selectedOptionIds, setSelectedOptionIds] = useState<string[]>([]);
     const [pdfMode, setPdfMode] = useState<'pricing' | 'no-pricing'>('pricing');
     const hasRepName = Boolean(assignedToName && assignedToName.trim().length > 0);
-    const [includeRepName, setIncludeRepName] = useState(hasRepName);
+    const [includeRepName, setIncludeRepName] = useState(false);
 
     useEffect(() => {
         if (open) {
             setSelectedOptionIds(useQuoteStore.getState().optionTabs.map((t) => t.id));
-            setIncludeRepName(hasRepName);
+            setIncludeRepName(false);
         }
-    }, [open, hasRepName]);
+    }, [open]);
 
     const handleGenerate = async () => {
         if (generatingRef.current) return;

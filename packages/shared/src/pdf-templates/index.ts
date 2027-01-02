@@ -10,7 +10,7 @@ import {
   parseGlazingSpec,
 } from '../catalog/helpers';
 
-export const PDF_TEMPLATE_VERSION = '2026.6';
+export const PDF_TEMPLATE_VERSION = '2026.7';
 export { PDF_VALIDITY_TEXT };
 
 export const PDF_FOOTER_TEMPLATE = `
@@ -178,9 +178,202 @@ const PRECOMPILED_PDF_CSS = `
   }
   .logo-card img { max-width: 100%; max-height: 92px; object-fit: contain; border-radius: 6px; }
   .section { padding: 28px 44px; }
-  .notes-top-section { padding: 22px 44px 4px 44px; }
-  .notes-top-section .card { margin-bottom: 0; }
-  .notes-top-section .card-title { break-after: avoid; page-break-after: avoid; }
+  .notes-top-section { padding: 20px 44px 4px 44px; }
+  .notes-top-section .notes-pass { margin-bottom: 0; }
+  .notes-pass-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    border-bottom: 1px solid #f1f5f9;
+    padding-bottom: 8px;
+    margin-bottom: 10px;
+    break-after: avoid;
+    page-break-after: avoid;
+  }
+  .notes-pass-title-group { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .notes-pass-icon {
+    width: 20px;
+    height: 20px;
+    border-radius: 6px;
+    background: #2c4a52;
+    color: #ffffff;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .notes-pass-title {
+    font-size: 11px;
+    font-weight: 800;
+    text-transform: uppercase;
+    letter-spacing: 0.1em;
+    color: #2c4a52;
+  }
+  .notes-pass-tag {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 9999px;
+    background: #f1f5f9;
+    border: 1px solid #e2e8f0;
+    color: #475569;
+    font-size: 10px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+    flex-shrink: 0;
+    font-variant-numeric: tabular-nums;
+  }
+  .notes-pass-text {
+    font-size: 12.5px;
+    line-height: 1.55;
+    color: #1e293b;
+    overflow-wrap: anywhere;
+    word-break: break-word;
+    orphans: 3;
+    widows: 3;
+  }
+  .notes-para { margin: 0; }
+  .notes-para + .notes-para { margin-top: 4px; }
+  .notes-gap { height: 7px; }
+  .notes-bullet {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    margin-top: 4px;
+  }
+  .notes-bullet:first-child { margin-top: 0; }
+  .notes-dot {
+    width: 5px;
+    height: 5px;
+    border-radius: 9999px;
+    background: #2c4a52;
+    margin-top: 7px;
+    flex-shrink: 0;
+  }
+  /* Horizontal Boarding Pass (full-width notes when concise/medium) */
+  .notes-pass--horizontal {
+    display: flex;
+    align-items: stretch;
+    width: 100%;
+    margin-bottom: 16px;
+    background: #ffffff;
+  }
+  .notes-pass-main {
+    flex: 1;
+    min-width: 0;
+    background: #ffffff;
+    border: 1px solid #e5e7eb;
+    border-right: none;
+    border-radius: 16px 0 0 16px;
+    padding: 16px 20px;
+  }
+  .notes-pass-tear-v {
+    position: relative;
+    width: 18px;
+    flex-shrink: 0;
+    background: linear-gradient(90deg, #ffffff 0%, #ffffff 50%, #fafcfd 50%, #fafcfd 100%);
+    border-top: 1px solid #e5e7eb;
+    border-bottom: 1px solid #e5e7eb;
+    display: flex;
+    justify-content: center;
+    padding: 14px 0;
+  }
+  .notes-pass-tear-v-line {
+    height: 100%;
+    border-left: 1.5px dashed #cbd5e1;
+  }
+  .notes-notch-top,
+  .notes-notch-bottom {
+    position: absolute;
+    left: 0;
+    width: 18px;
+    height: 10px;
+    display: block;
+    pointer-events: none;
+  }
+  .notes-notch-top { top: -1px; }
+  .notes-notch-bottom { bottom: -1px; }
+  .notes-pass-stub-v {
+    width: 214px;
+    flex-shrink: 0;
+    background: #fafcfd;
+    border: 1px solid #e5e7eb;
+    border-left: none;
+    border-radius: 0 16px 16px 0;
+    padding: 14px 18px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .stub-meta-row {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 10px;
+  }
+  /* Vertical Boarding Pass (narrow two-col option notes & very long flowable notes) */
+  .notes-pass--vertical {
+    width: 100%;
+    margin-bottom: 16px;
+    background: #ffffff;
+  }
+  .notes-pass-body {
+    background: #ffffff;
+    border: 1px solid #e5e7eb;
+    border-bottom: none;
+    border-radius: 16px 16px 0 0;
+    padding: 16px 20px 12px 20px;
+  }
+  .notes-pass-footer {
+    break-inside: avoid;
+    page-break-inside: avoid;
+  }
+  .notes-pass-tear-h {
+    position: relative;
+    height: 18px;
+    background: linear-gradient(180deg, #ffffff 0%, #ffffff 50%, #fafcfd 50%, #fafcfd 100%);
+    border-left: 1px solid #e5e7eb;
+    border-right: 1px solid #e5e7eb;
+    display: flex;
+    align-items: center;
+    padding: 0 16px;
+  }
+  .notes-pass-tear-h-line {
+    width: 100%;
+    border-top: 1.5px dashed #cbd5e1;
+  }
+  .notes-notch-left,
+  .notes-notch-right {
+    position: absolute;
+    top: 0;
+    width: 10px;
+    height: 18px;
+    display: block;
+    pointer-events: none;
+  }
+  .notes-notch-left { left: -1px; }
+  .notes-notch-right { right: -1px; }
+  .notes-pass-stub-h {
+    background: #fafcfd;
+    border: 1px solid #e5e7eb;
+    border-top: none;
+    border-radius: 0 0 16px 16px;
+    padding: 10px 20px 12px 20px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+  }
+  .stub-val { font-size: 12px; font-weight: 700; color: #0f172a; margin-top: 1px; line-height: 1.3; overflow-wrap: anywhere; }
+  .stub-sub { font-size: 10.5px; color: #64748b; margin-top: 2px; }
+  .stub-mono { font-variant-numeric: tabular-nums; }
+  .stub-right { text-align: right; flex-shrink: 0; }
+  .stub-barcode { width: 100%; color: #1e3339; }
+  .stub-barcode-h { flex: 1; min-width: 96px; max-width: 190px; }
+  .stub-barcode svg { display: block; width: 100%; height: 26px; }
   .option-header {
     background: linear-gradient(90deg, #2c4a52 0%, #1e3339 100%);
     border-radius: 14px;
@@ -252,7 +445,6 @@ const PRECOMPILED_PDF_CSS = `
   .price-row.discount-row { color: #047857; font-weight: 600; }
   .price-row.surcharge-row { color: #b91c1c; font-weight: 600; }
   .price-row.total-row { font-size: 18px; font-weight: 800; color: #2c4a52; padding-top: 10px; border-top: 2px solid #2c4a52; margin-top: 6px; }
-  .notes-box { background: #f8fafc; border-left: 4px solid #2c4a52; padding: 12px 14px; border-radius: 8px; font-size: 12.5px; line-height: 1.55; color: #334155; white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; orphans: 3; widows: 3; }
   .summary-table { width: 100%; border-collapse: collapse; font-size: 13px; }
   .summary-table th { text-align: left; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: #64748b; padding: 0 8px 10px 8px; border-bottom: 1px solid #e2e8f0; }
   .summary-table th.num, .summary-table td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -292,12 +484,183 @@ function renderSpecCell(label: string, value: string): string {
   return `<div><div class="spec-label">${escapeHtml(label)}</div><div class="spec-val">${escapeHtml(value)}</div></div>`;
 }
 
+/** Deterministic crisp vector SVG barcode seeded from quote/option metadata (zero JS, strict-CSP safe). */
+function renderTicketBarcodeSvg(seed: string): string {
+  let n = 7;
+  for (let i = 0; i < seed.length; i++) {
+    n = (n * 31 + seed.charCodeAt(i)) % 2_147_483_647;
+  }
+  const rects: string[] = [];
+  let x = 0;
+  while (x < 200) {
+    n = (n * 16_807) % 2_147_483_647;
+    const w = 1 + (n % 3);
+    n = (n * 16_807) % 2_147_483_647;
+    const gap = 1 + (n % 3);
+    rects.push(`<rect x="${x}" y="0" width="${w}" height="28" fill="currentColor" />`);
+    x += w + gap;
+  }
+  return `<svg class="pdf-ticket-barcode" viewBox="0 0 200 28" preserveAspectRatio="none" aria-hidden="true">${rects.join('')}</svg>`;
+}
+
+/** Formats raw multi-line notes cleanly onto the card surface without nested boxes. */
+function renderNotesBodyHtml(rawNotes: string): string {
+  const lines = rawNotes.replace(/\r\n/g, '\n').split('\n');
+  const blocks: string[] = [];
+  let previousBlank = false;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      if (blocks.length > 0 && !previousBlank) {
+        blocks.push('<div class="notes-gap"></div>');
+        previousBlank = true;
+      }
+      continue;
+    }
+    previousBlank = false;
+    const bulletMatch = trimmed.match(/^(?:[-•*▪])\s+(.+)$/);
+    if (bulletMatch) {
+      blocks.push(
+        `<div class="notes-bullet"><span class="notes-dot"></span><span>${escapeHtml(bulletMatch[1])}</span></div>`
+      );
+    } else {
+      blocks.push(`<p class="notes-para">${escapeHtml(trimmed)}</p>`);
+    }
+  }
+
+  return `<div class="notes-pass-text">${blocks.join('')}</div>`;
+}
+
+interface RenderNotesPassInput {
+  title: string;
+  tag: string;
+  notes: string;
+  barcodeSeed: string;
+  shortId: string;
+  displayDate: string;
+  salesRepName?: string;
+  allowHorizontal: boolean;
+}
+
+function renderNotesPass(opts: RenderNotesPassInput): string {
+  const trimmed = opts.notes.trim();
+  if (!trimmed) return '';
+
+  const lineCount = trimmed.replace(/\r\n/g, '\n').split('\n').length;
+  const isLongNote = trimmed.length > 480 || lineCount > 6;
+  const useHorizontal = opts.allowHorizontal && !isLongNote;
+  const repName = (opts.salesRepName || '').trim();
+  const barcodeSvg = renderTicketBarcodeSvg(opts.barcodeSeed);
+  const notesBodyHtml = renderNotesBodyHtml(trimmed);
+
+  const headerHtml = `<div class="notes-pass-head">
+    <div class="notes-pass-title-group">
+      <span class="notes-pass-icon">
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+          <polyline points="14 2 14 8 20 8"></polyline>
+          <line x1="16" y1="13" x2="8" y2="13"></line>
+          <line x1="16" y1="17" x2="8" y2="17"></line>
+        </svg>
+      </span>
+      <span class="notes-pass-title">${escapeHtml(opts.title)}</span>
+    </div>
+    <span class="notes-pass-tag">${escapeHtml(opts.tag)}</span>
+  </div>`;
+
+  if (useHorizontal) {
+    const stubMetaHtml = repName
+      ? `<div class="stub-meta-row">
+          <div style="min-width: 0;">
+            <div class="spec-label">Prepared By</div>
+            <div class="stub-val">${escapeHtml(repName)}</div>
+          </div>
+          <div class="stub-right">
+            <div class="spec-label">Issued</div>
+            <div class="stub-val stub-mono">${escapeHtml(opts.displayDate)}</div>
+          </div>
+        </div>`
+      : `<div class="stub-meta-row">
+          <div>
+            <div class="spec-label">Quote Ref</div>
+            <div class="stub-val stub-mono">#${escapeHtml(opts.shortId)}</div>
+          </div>
+          <div class="stub-right">
+            <div class="spec-label">Issued</div>
+            <div class="stub-val stub-mono">${escapeHtml(opts.displayDate)}</div>
+          </div>
+        </div>`;
+
+    return `<div class="notes-pass notes-pass--horizontal no-break">
+      <div class="notes-pass-main">
+        ${headerHtml}
+        ${notesBodyHtml}
+      </div>
+      <div class="notes-pass-tear-v">
+        <svg class="notes-notch-top" viewBox="0 0 18 10" aria-hidden="true">
+          <path d="M -0.5 -1 L -0.5 0 A 9 9 0 0 0 18.5 0 L 18.5 -1 Z" fill="#ffffff"></path>
+          <path d="M 0.5 0.5 A 8.5 8.5 0 0 0 17.5 0.5" fill="none" stroke="#e5e7eb" stroke-width="1"></path>
+        </svg>
+        <div class="notes-pass-tear-v-line"></div>
+        <svg class="notes-notch-bottom" viewBox="0 0 18 10" aria-hidden="true">
+          <path d="M -0.5 11 L -0.5 10 A 9 9 0 0 1 18.5 10 L 18.5 11 Z" fill="#ffffff"></path>
+          <path d="M 0.5 9.5 A 8.5 8.5 0 0 1 17.5 9.5" fill="none" stroke="#e5e7eb" stroke-width="1"></path>
+        </svg>
+      </div>
+      <div class="notes-pass-stub-v">
+        ${stubMetaHtml}
+        <div class="stub-barcode">${barcodeSvg}</div>
+      </div>
+    </div>`;
+  }
+
+  const verticalStubRightHtml = repName
+    ? `<div class="stub-right">
+        <div class="spec-label">Prepared By</div>
+        <div class="stub-val">${escapeHtml(repName)}</div>
+        <div class="stub-sub stub-mono">${escapeHtml(opts.displayDate)}</div>
+      </div>`
+    : `<div class="stub-right">
+        <div class="spec-label">Quote Ref</div>
+        <div class="stub-val stub-mono">#${escapeHtml(opts.shortId)}</div>
+        <div class="stub-sub stub-mono">${escapeHtml(opts.displayDate)}</div>
+      </div>`;
+
+  return `<div class="notes-pass notes-pass--vertical${isLongNote ? '' : ' no-break'}">
+    <div class="notes-pass-body">
+      ${headerHtml}
+      ${notesBodyHtml}
+    </div>
+    <div class="notes-pass-footer">
+      <div class="notes-pass-tear-h">
+        <svg class="notes-notch-left" viewBox="0 0 10 18" aria-hidden="true">
+          <path d="M -1 -0.5 L 0 -0.5 A 9 9 0 0 1 0 18.5 L -1 18.5 Z" fill="#ffffff"></path>
+          <path d="M 0.5 0.5 A 8.5 8.5 0 0 1 0.5 17.5" fill="none" stroke="#e5e7eb" stroke-width="1"></path>
+        </svg>
+        <div class="notes-pass-tear-h-line"></div>
+        <svg class="notes-notch-right" viewBox="0 0 10 18" aria-hidden="true">
+          <path d="M 11 -0.5 L 10 -0.5 A 9 9 0 0 0 10 18.5 L 11 18.5 Z" fill="#ffffff"></path>
+          <path d="M 9.5 0.5 A 8.5 8.5 0 0 0 9.5 17.5" fill="none" stroke="#e5e7eb" stroke-width="1"></path>
+        </svg>
+      </div>
+      <div class="notes-pass-stub-h">
+        <div class="stub-barcode stub-barcode-h">${barcodeSvg}</div>
+        ${verticalStubRightHtml}
+      </div>
+    </div>
+  </div>`;
+}
+
 function renderOptionBlock(
   opt: PricedOptionTab,
   idx: number,
   totalOptions: number,
   includePricing: boolean,
   hstPctLabel: string,
+  shortId: string,
+  displayDate: string,
+  salesRepName?: string,
   suppressLeadingBreak = false
 ): string {
   const c = opt.config;
@@ -473,8 +836,17 @@ function renderOptionBlock(
           </div>
 
           ${
-            opt.optionNotes
-              ? `<div class="card"><div class="card-title">Option Notes</div><div class="notes-box">${escapeHtml(opt.optionNotes)}</div></div>`
+            opt.optionNotes && opt.optionNotes.trim()
+              ? renderNotesPass({
+                  title: 'Option Notes',
+                  tag: totalOptions > 1 ? `Option ${idx + 1}` : `#${shortId}`,
+                  notes: opt.optionNotes,
+                  barcodeSeed: `${shortId}-OPT-${idx + 1}-${opt.tabId || opt.tabName || ''}`,
+                  shortId,
+                  displayDate,
+                  salesRepName,
+                  allowHorizontal: !includePricing,
+                })
               : ''
           }
         </div>
@@ -585,7 +957,16 @@ export function renderQuoteHtml(input: RenderQuotePdfInput): string {
 
     ${
       trimmedNotes
-        ? `<div class="notes-top-section"><div class="card"><div class="card-title">General Project Notes</div><div class="notes-box">${escapeHtml(trimmedNotes)}</div></div></div>`
+        ? `<div class="notes-top-section">${renderNotesPass({
+            title: 'Project Details',
+            tag: isMulti ? `${totalOptionsCount} Options` : `#${shortId}`,
+            notes: trimmedNotes,
+            barcodeSeed: `${shortId}-PROJECT-${input.quoteName || ''}`,
+            shortId,
+            displayDate,
+            salesRepName: input.salesRepName,
+            allowHorizontal: true,
+          })}</div>`
         : ''
     }`
     : '';
@@ -598,6 +979,9 @@ export function renderQuoteHtml(input: RenderQuotePdfInput): string {
         totalOptionsCount,
         includePricing,
         hstPctLabel,
+        shortId,
+        displayDate,
+        input.salesRepName,
         !includeCover && localIdx === 0
       )
     )

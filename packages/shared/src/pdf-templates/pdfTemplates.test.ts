@@ -32,7 +32,7 @@ describe('Phase A PDF Templates — Spec Cleanup, Notes Placement, Bi-Part, RSO,
       includePricing: true,
     });
 
-    expect(PDF_TEMPLATE_VERSION).toBe('2026.6');
+    expect(PDF_TEMPLATE_VERSION).toBe('2026.7');
     // Font stack preserved
     expect(html).toContain("'Outfit'");
     // Project Type remains in Door Specifications, but Pricing Breakdown omits New Construction/Builder adjustment lines
@@ -370,5 +370,88 @@ describe('Phase A PDF Templates — Spec Cleanup, Notes Placement, Bi-Part, RSO,
     expect(html).toContain('Itemized Pre-Tax Totals');
     expect(html).toContain('Combined Pre-Tax Total');
     expect(html).toContain('Combined Grand Total (2 Options, incl. 13% HST)');
+  });
+
+  it('renders boarding-pass Project Details & Option Notes with SVG barcodes in Pricing and No-Pricing PDFs, gating Prepared By on salesRepName', () => {
+    const cfg = createDefaultQuoteConfig('Capri');
+    const priced = priceQuoteOptions([
+      {
+        tabId: 'opt-bp-1',
+        tabName: 'Main Patio',
+        optionNotes: '- Confirm sill pan flashing\n- Keyed exterior cylinder',
+        config: cfg,
+      },
+    ]);
+
+    for (const includePricing of [true, false]) {
+      // Default: salesRepName omitted -> Prepared By must NOT appear
+      const defaultHtml = renderQuoteHtml({
+        quoteId: 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff',
+        quoteName: 'Boarding Pass Verification',
+        notes: 'Site access via side gate.\n- Deliver before 11am',
+        catalogVersion: priced.catalogVersion,
+        options: priced.options,
+        grandTotal: priced.grandTotal,
+        includePricing,
+      });
+
+      expect(defaultHtml).toContain('Project Details');
+      expect(defaultHtml).toContain('Option Notes');
+      expect(defaultHtml).toContain('class="notes-bullet"');
+      // Both general and option tickets include deterministic SVG barcodes
+      const barcodes = defaultHtml.match(/class="pdf-ticket-barcode"/g) || [];
+      expect(barcodes.length).toBe(2);
+      expect(defaultHtml).not.toContain('Prepared By');
+      expect(defaultHtml).toContain('Quote Ref');
+
+      // General Project Details uses horizontal pass; Option Notes uses vertical in Pricing (two-col) and horizontal in No-Pricing (single-col)
+      expect(defaultHtml).toContain('class="notes-pass notes-pass--horizontal');
+      if (includePricing) {
+        expect(defaultHtml).toContain('class="notes-pass notes-pass--vertical');
+      } else {
+        expect(defaultHtml).not.toContain('class="notes-pass notes-pass--vertical');
+      }
+
+      // With salesRepName toggled ON -> Prepared By renders in both stubs
+      const withRepHtml = renderQuoteHtml({
+        quoteId: 'bbbbbbbb-cccc-dddd-eeee-ffffffffffff',
+        quoteName: 'Boarding Pass Verification',
+        notes: 'Site access via side gate.',
+        catalogVersion: priced.catalogVersion,
+        options: priced.options,
+        grandTotal: priced.grandTotal,
+        includePricing,
+        salesRepName: 'Alex Mercer',
+      });
+      const preparedMatches = withRepHtml.match(/Prepared By/g) || [];
+      expect(preparedMatches.length).toBe(2);
+      expect(withRepHtml).toContain('Alex Mercer');
+    }
+
+    // Blank / whitespace-only notes render zero ticket cards
+    const emptyPriced = priceQuoteOptions([{ tabId: 'opt-empty', tabName: 'Main', optionNotes: '   ', config: cfg }]);
+    const emptyHtml = renderQuoteHtml({
+      quoteId: 'cccccccc-dddd-eeee-ffff-000000000000',
+      notes: '   \n  ',
+      catalogVersion: emptyPriced.catalogVersion,
+      options: emptyPriced.options,
+      grandTotal: emptyPriced.grandTotal,
+      includePricing: true,
+    });
+    expect(emptyHtml).not.toContain('class="pdf-ticket-barcode"');
+    expect(emptyHtml).not.toContain('Project Details');
+    expect(emptyHtml).not.toContain('Option Notes');
+
+    // Very long project notes (>480 chars) automatically switch to flowable vertical ticket without outer no-break
+    const longNoteHtml = renderQuoteHtml({
+      quoteId: 'dddddddd-eeee-ffff-0000-111111111111',
+      notes: 'Detailed installation scope. '.repeat(25),
+      catalogVersion: emptyPriced.catalogVersion,
+      options: emptyPriced.options,
+      grandTotal: emptyPriced.grandTotal,
+      includePricing: true,
+    });
+    expect(longNoteHtml).toContain('class="notes-pass notes-pass--vertical"');
+    expect(longNoteHtml).not.toContain('class="notes-pass notes-pass--vertical no-break"');
   });
 });
